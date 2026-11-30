@@ -37,6 +37,10 @@ pub struct Node {
     pub status: Status,
     pub micro_summary: String,
     pub children: Vec<String>,
+    #[serde(default, deserialize_with = "text")]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "flag")]
+    pub next: bool,
     #[serde(default)]
     pub warnings: Option<String>,
     #[serde(default)]
@@ -47,6 +51,19 @@ pub struct Node {
     pub discard_reason: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+}
+
+/// `kind` and `next` are display metadata the source grammar does not type. A value of any
+/// other JSON type stays opaque, as all unknown metadata does, and the row shows none.
+fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)? == serde_json::Value::Bool(true))
 }
 
 #[allow(dead_code)] // artifact observers use Forest directly; row observer uses Request/project
@@ -72,11 +89,15 @@ pub struct Response<'a> {
 pub struct Row<'a> {
     pub depth: usize,
     pub id: &'a str,
+    /// Always keyed, so rows keep one column order; a node without a kind shows null.
+    pub kind: Option<&'a str>,
     pub name: &'a str,
     pub status: Status,
     pub children: usize,
     pub descendants: usize,
     pub micro_summary: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub next: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,11 +314,13 @@ fn row<'a>(node: &'a Node, depth: usize, descendants: &HashMap<&'a str, usize>) 
     Row {
         depth,
         id: &node.id,
+        kind: nonempty(node.kind.as_deref()),
         name: &node.name,
         status: node.status,
         children: node.children.len(),
         descendants: descendants[node.id.as_str()],
         micro_summary: &node.micro_summary,
+        next: node.next,
         warnings: nonempty(node.warnings.as_deref()),
         blocker: active_reason(node, "blocker"),
         deferred_reason: active_reason(node, "deferred_reason"),

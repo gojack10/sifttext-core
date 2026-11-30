@@ -62,7 +62,8 @@ const COMPACT: &str = "SELECT id,name,status,micro_summary,children,
           AND (json_type(record,'$.discard_reason') IS NULL OR json_type(record,'$.discard_reason')='text')
         THEN json_object('warnings',json_extract(record,'$.warnings'),
             'blocker',json_extract(record,'$.blocker'),'deferred_reason',json_extract(record,'$.deferred_reason'),
-            'discard_reason',json_extract(record,'$.discard_reason')) END
+            'discard_reason',json_extract(record,'$.discard_reason'),
+            'kind',record->'$.kind','next',record->'$.next') END
         FROM nodes";
 fn compact_node(row: &rusqlite::Row<'_>) -> Result<Node> {
     let fields: Option<String> = row.get(5)?;

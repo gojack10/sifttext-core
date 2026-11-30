@@ -183,7 +183,7 @@ fn knowledge_fields(lines: &mut Vec<String>, home: &Path, sifttext: &Path) -> Re
     let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
     let fd = retrieval_tool(&["fd", "fdfind"]).unwrap_or_else(|| PathBuf::from("fd"));
     let command = format!(
-        "{} -HI -t l --max-depth 1 . {} | sort | {} outline {} - | cut -f1,3",
+        "{} -HI -t l --max-depth 1 . {} | sort | {} outline {} - | cut -f1,4",
         quote(&fd), quote(&home.join("trees")), quote(sifttext), quote(home),
     );
     field(lines, "trees-command", json!(command))?;

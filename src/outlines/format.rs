@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 // Full outline rows have fixed columns so each row has the same token cost
 // wherever it appears. Optional fields are always keyed.
-const FULL_OUTLINE_FIELDS: [&str; 6] =
-    ["children", "depth", "id", "micro_summary", "name", "status"];
+const FULL_OUTLINE_FIELDS: [&str; 7] =
+    ["children", "depth", "id", "kind", "micro_summary", "name", "status"];
 
 pub(crate) fn full_outline_header(version: &str, rows: i64) -> String {
     let version = scalar(&Value::from(version)).expect("version is a LEAN scalar");

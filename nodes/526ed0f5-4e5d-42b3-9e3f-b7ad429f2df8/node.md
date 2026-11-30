@@ -46,7 +46,7 @@ Use an available equivalent when installation is blocked, and report the obstacl
 
 ## Search and read
 
-`rg -l` and fd print bare paths. `sifttext outline STORE -` accepts node IDs or paths from any producer and returns each once, in input order, without ranking or a cap, so one call both finds the nodes and names them. Rows carry ID, name, status and micro-summary; nonempty status reasons and warnings remain as optional fields.
+`rg -l` and fd print bare paths. `sifttext outline STORE -` accepts node IDs or paths from any producer and returns each once, in input order, without ranking or a cap, so one call both finds the nodes and names them. Rows carry ID, kind, micro-summary, name and status. `kind` is the node's own `kind` metadata, and `_` when it has none. Nonempty status reasons and warnings remain as optional fields, and a node marked `next: true` adds `next:T`.
 
 ```sh
 rg -l -i "phrase|alternative wording" --glob node.md nodes | sifttext outline . -

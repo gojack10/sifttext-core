@@ -11,7 +11,7 @@ Run `sifttext instructions [HOME]` before knowledge work. Read `onboarding-entry
 
 `knowledge-home` names the resolved absolute knowledge directory. `knowledge-home-entries` contains its indented `ls -1` output: immediate non-hidden names, without reading their contents.
 
-Immediately after that listing, `trees-command` gives the reproducible query and `trees-output` contains its root IDs and names. The CLI runs the query for the agent: fd finds the immediate root shortcuts under `trees/`, `sifttext outline` supplies their metadata, and `cut -f1,3` retains ID and name. The command uses the running Core executable and the available fd or fdfind executable. The CLI runs the pipeline with Bash's `pipefail` so an earlier command failure is reported too.
+Immediately after that listing, `trees-command` gives the reproducible query and `trees-output` contains its root IDs and names. The CLI runs the query for the agent: fd finds the immediate root shortcuts under `trees/`, `sifttext outline` supplies their metadata, and `cut -f1,4` retains ID and name. The command uses the running Core executable and the available fd or fdfind executable. The CLI runs the pipeline with Bash's `pipefail` so an earlier command failure is reported too.
 
 Use the names to choose a relevant tree; its descendants and node bodies remain available through ordinary retrieval. [Knowledge Layout](../b6107909-a33b-4c63-ab0d-351ba1a1b672/node.md) explains the directory entries.
 
