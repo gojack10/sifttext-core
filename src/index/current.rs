@@ -218,6 +218,110 @@ fn open_cache(directory: &Path, create: bool) -> Result<Connection> {
     Ok(connection)
 }
 
+fn readonly_open_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return matches!(
+            io.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        );
+    }
+    if let Some(rusqlite::Error::SqliteFailure(sqlite, _)) = error.downcast_ref() {
+        return matches!(
+            sqlite.code,
+            rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::ReadOnly
+        );
+    }
+    false
+}
+
+fn readonly_sidecars_clean(directory: &Path) -> Result<bool> {
+    if !absent(&directory.join("index.sqlite-journal"))? {
+        return Ok(false);
+    }
+    let wal = directory.join("index.sqlite-wal");
+    match fs::symlink_metadata(&wal) {
+        Ok(meta) => {
+            safe_regular(&wal)?;
+            Ok(meta.len() == 0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn sqlite_readonly_uri(path: &Path) -> Result<String> {
+    let raw = path.to_str().ok_or("non-UTF-8 cache path")?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Ok(encoded)
+}
+
+fn open_readonly_cache(directory: &Path) -> Result<Connection> {
+    crate::real_dir(directory)?;
+    let path = directory.join("index.sqlite");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = directory.join(format!("index.sqlite{suffix}"));
+        match fs::symlink_metadata(&p) {
+            Ok(_) => safe_regular(&p)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    require(
+        readonly_sidecars_clean(directory)?,
+        "knowledge index has uncheckpointed writes and needs writable access",
+    )?;
+    let uri = sqlite_readonly_uri(&path)?;
+    let connection = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    safe_regular(&path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch(
+        "PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-1024; PRAGMA query_only=ON;",
+    )?;
+    Ok(connection)
+}
+
+fn lock_shared_readonly(directory: &Path) -> Result<Option<File>> {
+    let path = directory.join("refresh.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let m = file.metadata()?;
+    require(m.is_file() && m.nlink() == 1, "unsafe refresh lock")?;
+    file.lock_shared()?;
+    let actual = fs::symlink_metadata(&path)?;
+    require(
+        actual.is_file()
+            && actual.nlink() == 1
+            && actual.dev() == m.dev()
+            && actual.ino() == m.ino(),
+        "replaced refresh lock",
+    )?;
+    Ok(Some(file))
+}
+
 fn absent(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
@@ -881,7 +985,18 @@ fn with_source<T>(
     let directory_id = identity(&directory)?;
     let private = if prepare { private_build(&directory)? } else { None };
     let active = private.as_ref().map(|(_, stage)| stage.path()).unwrap_or(&directory);
-    let mut connection = open_cache(active, prepare)?;
+    let _readonly_lock;
+    let (mut connection, readonly) = match open_cache(active, prepare) {
+        Ok(connection) => {
+            _readonly_lock = None;
+            (connection, false)
+        }
+        Err(error) if !prepare && readonly_open_error(error.as_ref()) => {
+            _readonly_lock = lock_shared_readonly(active)?;
+            (open_readonly_cache(active)?, true)
+        }
+        Err(error) => return Err(error),
+    };
     let database = active.join("index.sqlite");
     let database_id = identity(&database)?;
     let donor = prepared.and_then(|p| donor(p).ok());
@@ -903,6 +1018,9 @@ fn with_source<T>(
         require(prepare || (compatible(&tx)? && crate::outlines::indexed_current(&tx)?),
             &preparation_required(&root))?;
         let tx = if current(&tx, &snapshot, node_links)?.is_none() {
+            if readonly {
+                return Err("knowledge index needs refresh in a writable environment".into());
+            }
             drop(tx);
             let waiting = Instant::now();
             if private.is_none() { refresh_lock = Some(lock(&directory)?); }
@@ -926,7 +1044,11 @@ fn with_source<T>(
         // Real queries retain their post-query source barrier. Ensure-only
         // callers have no intervening query work; refresh already checked it.
         if verify_query && !snapshot.unchanged()? { continue }
-        let observer = open_cache(active, false)?;
+        let observer = if readonly {
+            open_readonly_cache(active)?
+        } else {
+            open_cache(active, false)?
+        };
         // A fresh connection observes another publisher's dirty generation;
         // the original read transaction cannot. No additional source scan.
         if current(&observer, &snapshot, node_links)? != Some((version.clone(), generation)) {
@@ -935,6 +1057,9 @@ fn with_source<T>(
         for (p, expected) in [(&directory, directory_id), (&database, database_id)] {
             let actual = identity(p)?;
             require((actual.0, actual.1) == (expected.0, expected.1), "replaced cache identity")?;
+            if readonly && p == &database {
+                require(actual == expected, "cache modified during read-only query")?;
+            }
         }
         if prepare {
             // SQLite keeps released pages until compaction. Do this on explicit

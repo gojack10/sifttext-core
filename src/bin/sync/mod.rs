@@ -311,26 +311,29 @@ impl Store {
         {
             return Err("unsafe sync state directory (requires owned real 0700 directory)".into());
         }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join("lock"))?;
-        if !lock.metadata()?.is_file() || lock.metadata()?.nlink() != 1 {
-            return Err("unsafe sync lock".into());
-        }
-        if locking {
+        let lock = if locking {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(root.join("lock"))?;
+            if !lock.metadata()?.is_file() || lock.metadata()?.nlink() != 1 {
+                return Err("unsafe sync lock".into());
+            }
             lock.try_lock()
                 .map_err(|_| "sync already running for this home")?;
-        }
+            Some(lock)
+        } else {
+            None
+        };
         Ok(Self {
             home,
             root,
             persisted: RefCell::new(None),
-            _lock: locking.then_some(lock),
+            _lock: lock,
         })
     }
     fn load(&self) -> Result<State> {

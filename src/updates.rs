@@ -280,13 +280,29 @@ fn load<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
 }
 fn lock(root: &Path, shared: bool) -> Result<fs::File> {
     crate::real_dir(root)?;
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(root.join("update.lock"))?;
+    let path = root.join("update.lock");
+    let open_rw = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    let f = if shared {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_rw()?,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        open_rw()?
+    };
     use std::os::unix::fs::MetadataExt;
     require(
         f.metadata()?.is_file() && f.metadata()?.nlink() == 1,
