@@ -324,7 +324,7 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|command| matches!(command.as_str(),
-        "outline" | "search" | "index" | "worktree" | "advance" | "accepted" | "submit" | "prepare-home"))
+        "outline" | "search" | "index" | "worktree" | "advance" | "accepted" | "submit" | "prepare-home" | "draft"))
         && let Some(home) = args.get(1)
     {
         sifttext_file_graph::home_format::ensure(&policy, Path::new(home))?;
@@ -492,6 +492,155 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                 return Err(error);
             }
             return Ok(());
+        }
+        [cmd, home, chat, rest @ ..] if cmd == "draft" => {
+            let home_path = absolute(home)?;
+            let mut request_text: Option<String> = None;
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--request" => {
+                        let val = rest.get(i + 1)
+                            .ok_or("usage: sifttext draft HOME CHAT_FILE [--request TEXT] [--dry-run]")?;
+                        request_text = Some(val.clone());
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("unknown draft option: {other}\nusage: sifttext draft HOME CHAT_FILE [--request TEXT] [--dry-run]").into());
+                    }
+                }
+            }
+            let (chat_bytes, local_chat_path): (Vec<u8>, Option<PathBuf>) =
+                match sifttext_file_graph::claude_chat::reference(chat).filter(|_| !Path::new(chat).is_file()) {
+                    Some(reference) => {
+                        let fetched = sifttext_file_graph::claude_chat::fetch(&reference)?;
+                        (fetched.bytes, None)
+                    }
+                    None => {
+                        let p = absolute(chat)?;
+                        let bytes = fs::read(&p)?;
+                        (bytes, Some(p))
+                    }
+                };
+            if chat_bytes.is_empty() {
+                return Err("chat file is empty".into());
+            }
+            let sync_enabled = sifttext_file_graph::sync_policy::settings(&home_path)
+                .map(|s| s.mode == "enabled")
+                .unwrap_or(false);
+            if sync_enabled {
+                let sync_args = vec!["sync".into(), "once".into(), home_path.display().to_string()];
+                let _ = sync::run(&runtime, &sync_args)?;
+            }
+            let response = sifttext_file_graph::hosted_drafter::submit_and_poll(
+                &home_path,
+                &chat_bytes,
+                request_text.as_deref(),
+                dry_run,
+                sync_enabled,
+            )?;
+            let ok = response["status"].as_str() == Some("completed");
+            let mut applied = None;
+            if ok && !dry_run {
+                if response["synced"] == true && sync_enabled {
+                    let sync_args = vec!["sync".into(), "once".into(), home_path.display().to_string()];
+                    let _ = sync::run(&runtime, &sync_args)?;
+                    let retained = sifttext_file_graph::hosted_drafter::retain_local_artifacts(
+                        &home_path,
+                        local_chat_path.as_deref(),
+                        &response,
+                    )?;
+                    applied = Some(json!({
+                        "applied_commit": response["commit"],
+                        "artifacts_retained": retained,
+                        "synced": true,
+                    }));
+                } else {
+                    applied = Some(sifttext_file_graph::hosted_drafter::apply_bundle_and_artifacts(
+                        &policy,
+                        &home_path,
+                        local_chat_path.as_deref(),
+                        &response,
+                    )?);
+                    if sync_enabled {
+                        let sync_args = vec!["sync".into(), "once".into(), home_path.display().to_string()];
+                        let _ = sync::run(&runtime, &sync_args)?;
+                    }
+                }
+            }
+            if std::env::var("SIFTTEXT_RECEIPT_FORMAT").as_deref() == Ok("json") {
+                println!("{}", serde_json::to_string_pretty(&json!({"drafter": response, "applied": applied}))?);
+            } else {
+                println!("{}", sifttext_file_graph::hosted_drafter::render_summary(&response, applied.as_ref(), dry_run));
+            }
+            return if ok { Ok(()) } else {
+                Err(sifttext_file_graph::hosted_checks::ReportedCheckFailure.into())
+            };
+        }
+        [cmd, ..] if cmd == "draft" => {
+            return Err("usage: sifttext draft HOME CHAT_FILE [--request TEXT] [--dry-run]".into());
+        }
+        [cmd, job_id, rest @ ..] if cmd == "draft-result" => {
+            let mut home_opt: Option<PathBuf> = None;
+            let mut chat_opt: Option<PathBuf> = None;
+            let mut delete_flag = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--delete" => {
+                        delete_flag = true;
+                        i += 1;
+                    }
+                    "--home" => {
+                        let val = rest.get(i + 1)
+                            .ok_or("usage: sifttext draft-result JOB_ID [--home HOME] [--chat CHAT_FILE] [--delete]")?;
+                        home_opt = Some(absolute(val)?);
+                        i += 2;
+                    }
+                    "--chat" => {
+                        let val = rest.get(i + 1)
+                            .ok_or("usage: sifttext draft-result JOB_ID [--home HOME] [--chat CHAT_FILE] [--delete]")?;
+                        chat_opt = Some(absolute(val)?);
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("unknown draft-result option: {other}").into());
+                    }
+                }
+            }
+            if delete_flag {
+                sifttext_file_graph::hosted_drafter::delete(job_id)?;
+                println!("Deleted hosted Drafter job {job_id}.");
+                return Ok(());
+            }
+            let response = sifttext_file_graph::hosted_drafter::retrieve(job_id)?;
+            let ok = response["status"].as_str() == Some("completed");
+            let mut applied = None;
+            if ok && let Some(ref home_path) = home_opt {
+                sifttext_file_graph::home_format::ensure(&policy, home_path)?;
+                applied = Some(sifttext_file_graph::hosted_drafter::apply_bundle_and_artifacts(
+                    &policy,
+                    home_path,
+                    chat_opt.as_deref(),
+                    &response,
+                )?);
+            }
+            if std::env::var("SIFTTEXT_RECEIPT_FORMAT").as_deref() == Ok("json") {
+                println!("{}", serde_json::to_string_pretty(&json!({"drafter": response, "applied": applied}))?);
+            } else {
+                println!("{}", sifttext_file_graph::hosted_drafter::render_summary(&response, applied.as_ref(), home_opt.is_none()));
+            }
+            return if ok { Ok(()) } else {
+                Err(sifttext_file_graph::hosted_checks::ReportedCheckFailure.into())
+            };
+        }
+        [cmd, ..] if cmd == "draft-result" => {
+            return Err("usage: sifttext draft-result JOB_ID [--home HOME] [--chat CHAT_FILE] [--delete]".into());
         }
         [cmd, home, chat] if cmd == "trial-upload" => {
             // An existing file always means this conversation's own transcript.

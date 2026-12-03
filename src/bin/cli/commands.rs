@@ -81,9 +81,11 @@ const GROUPS: &[Group] = &[
         guide: "1b668703-b591-4790-ae6b-5c4202413de5",
         commands: &[
             command("epistemic-check HOME DRAFT COMMIT BASE WORK_PACKET.json [EXPLICIT_UUID ...]", "Review the prepared Git candidate with its work packet. Submission reuses an applicable saved PASS."),
+            command("draft HOME CHAT_FILE [--request TEXT] [--dry-run]", "Run the hosted Drafter using unified credits, then apply the saved commit locally."),
+            command("draft-result JOB_ID [--home HOME] [--chat CHAT_FILE] [--delete]", "Retrieve, apply, or delete a hosted Drafter job."),
             command("slop-check FILE|-", "Review writing quality").guide("869c330b-ec65-4ecd-9d03-9a09dab87010"),
             command("check-result ID [--delete]", "Retrieve or delete a saved check"),
-            command("credits", "Show checker credits"),
+            command("credits", "Show unified checker and Drafter credits"),
             command("credits --buy-10 [REQUEST_KEY]", "Request a credit checkout"),
         ],
     },

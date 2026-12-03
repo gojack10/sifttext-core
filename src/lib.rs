@@ -94,6 +94,7 @@ mod checked_publication_tests;
 mod coherent_capture;
 pub(crate) mod git_snapshot;
 pub mod hosted_checks;
+pub mod hosted_drafter;
 pub mod home_format;
 pub mod node_links;
 pub mod migration_size;

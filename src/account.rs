@@ -377,6 +377,19 @@ fn http_response(
     idempotency_key: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<(u16, Vec<u8>)> {
+    http_response_with_headers(origin, path, bearer, body, method, idempotency_key, deadline, &[])
+}
+
+fn http_response_with_headers(
+    origin: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<(&str, &str)>,
+    method: &str,
+    idempotency_key: Option<&str>,
+    deadline: Option<Instant>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>)> {
     if !matches!(method, "GET" | "POST" | "DELETE") {
         return Err("unsupported Platform HTTP method".into());
     }
@@ -397,6 +410,14 @@ fn http_response(
             "header = {}\n",
             config_string(&format!("Authorization: Bearer {token}"))?
         ));
+    }
+    if socket.is_none() {
+        for (name, val) in extra_headers {
+            config.push_str(&format!(
+                "header = {}\n",
+                config_string(&format!("{name}: {val}"))?
+            ));
+        }
     }
     if let Some(key) = idempotency_key {
         crate::require(!key.is_empty() && key.len() <= 128
@@ -426,7 +447,14 @@ fn http_response(
     let max_time = match deadline {
         Some(deadline) => format!("{:.1}",
             deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0)),
-        None => (if path == "/api/checks" { "600" } else { "20" }).to_owned(),
+        None => (if path == "/api/checks" {
+            "600"
+        } else if path == "/api/checks/trial-chats" || path.starts_with("/api/drafter/") {
+            "180"
+        } else {
+            "20"
+        })
+        .to_owned(),
     };
     let mut command = Command::new("curl");
     command.args([
@@ -438,7 +466,11 @@ fn http_response(
             "--max-time",
             &max_time,
             "--max-filesize",
-            if path.starts_with("/sync/v1/") { "46137344" } else { "1048576" },
+            if path.starts_with("/sync/v1/") || path.starts_with("/api/drafter/") {
+                "46137344"
+            } else {
+                "1048576"
+            },
             "--proto",
             "=http,https",
             "--write-out",
@@ -651,13 +683,24 @@ impl SyncAccess {
     pub(crate) fn request_idempotent(
         &mut self, method: &str, path: &str, body: Option<&Value>, key: Option<&str>,
     ) -> Result<(u16, Value)> {
+        self.request_with_headers(method, path, body, key, &[])
+    }
+
+    pub(crate) fn request_with_headers(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        key: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, Value)> {
         let encoded = body.map(serde_json::to_string).transpose()?;
         if path == "/api/checks" || path.starts_with("/api/checks/") {
             crate::require(encoded.as_ref().is_none_or(|body| body.len() <= CHECK_REQUEST_LIMIT),
                 "Encoded check request exceeds 128 KiB. Select a smaller input to allow for JSON fields and escaping.")?;
         }
         let (status, reply) = self.request_body(method, path,
-            encoded.as_deref().map(|s| ("application/json", s)), key, None)?;
+            encoded.as_deref().map(|s| ("application/json", s)), key, None, extra_headers)?;
         Ok((status, json_response(status, &reply)?))
     }
 
@@ -666,32 +709,33 @@ impl SyncAccess {
     pub(crate) fn post_until(&mut self, path: &str, body: &Value, deadline: Instant)
         -> Result<(u16, Vec<u8>)> {
         self.request_body("POST", path,
-            Some(("application/json", &serde_json::to_string(body)?)), None, Some(deadline))
+            Some(("application/json", &serde_json::to_string(body)?)), None, Some(deadline), &[])
     }
 
     pub(crate) fn upload_trial_chat(&mut self, text: &str) -> Result<(u16, Value)> {
         crate::require(!text.is_empty() && text.len() <= 128 * 1024 * 1024,
             "Trial chat must contain 1 byte to 128 MiB of UTF-8 text")?;
         let (status, reply) = self.request_body("POST", "/api/checks/trial-chats",
-            Some(("application/octet-stream", text)), None, None)?;
+            Some(("application/octet-stream", text)), None, None, &[])?;
         Ok((status, json_response(status, &reply)?))
     }
 
     fn request_body(&mut self, method: &str, path: &str,
-        body: Option<(&str, &str)>, key: Option<&str>, deadline: Option<Instant>)
+        body: Option<(&str, &str)>, key: Option<&str>, deadline: Option<Instant>,
+        extra_headers: &[(&str, &str)])
         -> Result<(u16, Vec<u8>)> {
         let Some(credentials) = self.credentials.as_ref() else {
-            return http_response(&origin()?, path, None, body, method, key, deadline);
+            return http_response_with_headers(&origin()?, path, None, body, method, key, deadline, extra_headers);
         };
         let origin = credentials.origin.clone();
         let resource = format!("{origin}/mcp");
         if credentials.resource != resource {
             self.renew(&resource)?;
         }
-        let mut response = http_response(&origin, path, Some(self.token()?), body, method, key, deadline)?;
+        let mut response = http_response_with_headers(&origin, path, Some(self.token()?), body, method, key, deadline, extra_headers)?;
         if response.0 == 401 {
             self.renew(&resource)?;
-            response = http_response(&origin, path, Some(self.token()?), body, method, key, deadline)?;
+            response = http_response_with_headers(&origin, path, Some(self.token()?), body, method, key, deadline, extra_headers)?;
         }
         Ok(response)
     }

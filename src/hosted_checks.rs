@@ -291,7 +291,7 @@ fn checkout(access: &mut SyncAccess, saved_key: Option<&str>) -> Result<()> {
         && url.bytes().all(|b| b.is_ascii_graphic()),
         "The server returned an invalid checkout URL. Retain the request key for recovery.")?;
     require(value["amount_usd"] == "10.00"
-        && matches!(value["credits"].as_u64(), Some(1000 | 2500)),
+        && matches!(value["credits"].as_u64(), Some(1000 | 2500 | 6000)),
         "Unexpected checkout price or credit amount. Do not pay. Retain the request key for review.")?;
     let mut out = std::io::stdout().lock();
     writeln!(out, "Open this URL to complete the purchase:\n{url}")?;
