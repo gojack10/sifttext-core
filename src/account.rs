@@ -511,6 +511,65 @@ fn http_response_with_headers(
     Ok((status, response))
 }
 
+/// One streamed sync download: the HTTP status and the history and account home the service named.
+pub struct Download {
+    pub status: u16,
+    pub accepted: String,
+    pub home: String,
+}
+
+/// Streams a sync response body to `destination` instead of holding it in memory.
+/// A refusal leaves the service's JSON error in `destination`.
+pub fn http_download(origin: &str, path: &str, bearer: &str, destination: &Path, limit: u64) -> Result<Download> {
+    // A header file, not curl's %header{} write-out: Ubuntu 22.04 ships curl 7.81, which lacks it.
+    let headers = tempfile::Builder::new().prefix("sifttext-http-").tempfile()?;
+    let socket = std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET");
+    let mut config = format!(
+        "url = {}\noutput = {}\ndump-header = {}\nwrite-out = \"%{{http_code}}\"\n",
+        config_string(&format!("{}{path}", if socket.is_some() { "http://localhost" } else { origin }))?,
+        config_string(destination.to_str().ok_or("invalid download path")?)?,
+        config_string(headers.path().to_str().ok_or("invalid download path")?)?,
+    );
+    match &socket {
+        Some(socket) => config.push_str(&format!("unix-socket = {}\nproxy = \"\"\n",
+            config_string(socket.to_str().ok_or("invalid account socket path")?)?)),
+        None => config.push_str(&format!("header = {}\n",
+            config_string(&format!("Authorization: Bearer {bearer}"))?)),
+    }
+    let mut child = Command::new("curl")
+        // No total deadline: a long history takes as long as the connection needs.
+        // A transfer that moves no data for a minute has stalled.
+        .args(["-q", "--silent", "--show-error", "--connect-timeout", "5",
+            "--speed-limit", "1", "--speed-time", "60",
+            "--max-filesize", &limit.to_string(), "--proto", "=http,https", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "sync requires curl (an installer prerequisite)")?;
+    let sent = child.stdin.take().ok_or("missing HTTP input")?.write_all(config.as_bytes());
+    let output = child.wait_with_output()?;
+    sent?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().rev().find_map(|line| line.strip_prefix("curl: ("))
+            .map_or_else(|| format!("curl {}", output.status), |line| format!("curl ({line}"));
+        return Err(TransportFailure(detail).into());
+    }
+    let received = std::fs::read_to_string(headers.path())?;
+    let header = |name: &str| {
+        received.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        }).unwrap_or_default()
+    };
+    Ok(Download {
+        status: std::str::from_utf8(&output.stdout)?.parse()?,
+        accepted: header("x-sifttext-accepted"),
+        home: header("x-sifttext-home"),
+    })
+}
+
 fn json_response(status: u16, body: &[u8]) -> Result<Value> {
     if body.is_empty() {
         Ok(Value::Null)

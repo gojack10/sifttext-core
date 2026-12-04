@@ -22,6 +22,8 @@ use std::{
 
 const ENDPOINT: &str = account::WORKSPACE_ORIGIN;
 const LIMIT: usize = 32 * 1024 * 1024;
+/// The service streams a device's download and refuses a packed history above 1 GiB.
+const DOWNLOAD_LIMIT: u64 = 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -423,6 +425,17 @@ impl Exchange {
             Some(self.auth.token()?),
             body.map(|s| ("application/json", s)),
         )
+    }
+    /// Streams hosted history to `destination`. The preceding state request already
+    /// renewed authorization and verified this account's home.
+    fn download(&self, path: &str, destination: &Path) -> Result<account::Download> {
+        let download = account::http_download(&self.endpoint, path, self.auth.token()?, destination, DOWNLOAD_LIMIT)?;
+        if download.status != 200 {
+            let refusal = fs::File::open(destination)?.take(4096);
+            checked_response((download.status, serde_json::from_reader(refusal).unwrap_or(Value::Null)))?;
+            return Err("sync download returned no history".into());
+        }
+        Ok(download)
     }
     fn request(&mut self, path: &str, body: Option<&Value>) -> Result<Value> {
         let encoded = body.map(Value::to_string);
@@ -933,17 +946,17 @@ fn cycle(store: &Store, state: &mut State, runtime: &Path) -> Result<()> {
                 } else {
                     let path = have
                         .as_ref()
-                        .map(|h| format!("/sync/v1/objects?have={h}"))
-                        .unwrap_or_else(|| "/sync/v1/objects".into());
-                    let response = exchange.request(&path, None)?;
-                    compatible(&response)?;
-                    if response["home"]["id"] != remote["home"]["id"] {
+                        .map(|h| format!("/sync/v1/bundle?have={h}"))
+                        .unwrap_or_else(|| "/sync/v1/bundle".into());
+                    let bundle = tempfile::NamedTempFile::new_in(&publication.root)?;
+                    let download = exchange.download(&path, bundle.path())?;
+                    if Some(download.home.as_str()) != remote["home"]["id"].as_str() {
                         return Err("sync object ownership mismatch".into());
                     }
-                    if response["accepted"].as_str() != remote_sha {
+                    if Some(download.accepted.as_str()) != remote_sha {
                         return Err("hosted accepted state changed; retry without uploading".into());
                     }
-                    import_bundle(&publication, &response, incoming)?;
+                    import_bundle(&publication, bundle.path(), incoming)?;
                 }
             }
             scoped_history(&publication, incoming, HistoryScope::Received)?;
@@ -1031,34 +1044,21 @@ fn retain_selected_error(
     }
     store.save(state)
 }
-fn import_bundle(store: &Store, response: &Value, incoming: &str) -> Result<()> {
-    if let Some(encoded) = response["bundle"].as_str() {
-        if encoded.len() > LIMIT.div_ceil(3) * 4 {
-            return Err("oversized received bundle".into());
-        }
-        let bytes = STANDARD.decode(encoded)?;
-        if bytes.len() > LIMIT {
-            return Err("oversized received bundle".into());
-        }
-        let mut bundle = tempfile::NamedTempFile::new_in(&store.root)?;
-        bundle.write_all(&bytes)?;
-        let path = bundle.path().to_str().ok_or("non-UTF8 bundle")?;
-        git(&store.home, &["bundle", "verify", path])?;
-        if git(&store.home, &["bundle", "list-heads", path])?
-            != format!("{incoming} refs/heads/main")
-        {
-            return Err("received bundle does not match advertised history".into());
-        }
-        git(
-            &store.home,
-            &[
-                "fetch",
-                "--no-tags",
-                path,
-                &format!("refs/heads/main:refs/sifttext-sync/objects/{incoming}"),
-            ],
-        )?;
+fn import_bundle(store: &Store, bundle: &Path, incoming: &str) -> Result<()> {
+    let path = bundle.to_str().ok_or("non-UTF8 bundle")?;
+    git(&store.home, &["bundle", "verify", path])?;
+    if git(&store.home, &["bundle", "list-heads", path])? != format!("{incoming} refs/heads/main") {
+        return Err("received bundle does not match advertised history".into());
     }
+    git(
+        &store.home,
+        &[
+            "fetch",
+            "--no-tags",
+            path,
+            &format!("refs/heads/main:refs/sifttext-sync/objects/{incoming}"),
+        ],
+    )?;
     Ok(())
 }
 fn unresolved(store: &Store, state: &State, accepted: &str) -> Result<BTreeSet<String>> {
