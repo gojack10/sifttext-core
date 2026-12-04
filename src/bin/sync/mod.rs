@@ -835,9 +835,15 @@ fn receive(
     for name in ["nodes", "trees"] {
         fs::create_dir_all(worktree.join(name))?;
     }
-    let Some(base) = base else {
-        state.repair_mut(incoming).check = "unrelated_histories".into();
-        return store.save(state);
+    let (base, commit) = match base {
+        Some(base) => (base, incoming.to_owned()),
+        None => match join_starter(store, &worktree, &accepted)? {
+            Some(joined) => (accepted.clone(), joined),
+            None => {
+                state.repair_mut(incoming).check = "unrelated_histories".into();
+                return store.save(state);
+            }
+        },
     };
     let receipt = local::submit_received(
         &super::checked_policy(runtime)?,
@@ -845,7 +851,7 @@ fn receive(
             repo: store.home.clone(),
             accepted_ref: "refs/heads/main".into(),
             draft: Some(worktree),
-            commit: Some(incoming.into()),
+            commit: Some(commit),
             base: Some(base),
             explicit: BTreeSet::new(),
             pause_before_publish: None,
@@ -871,6 +877,44 @@ fn receive(
         Err(_) => state.repair_mut(incoming).check = "home_or_publication_busy".into(),
     }
     store.save(state)
+}
+/// A device added to an account that already has hosted knowledge starts with
+/// only the starter commit its installer made. When the hosted history already
+/// holds every starter node, nothing in that home is the user's and there is
+/// nothing to reconcile: join the two histories under the hosted tree, unchanged,
+/// in `worktree`. Returns `None` for any other home, which reconciles as before.
+fn join_starter(store: &Store, worktree: &Path, accepted: &str) -> Result<Option<String>> {
+    if git(&store.home, &["log", "--format=%P%s", accepted])? != "knowledge: initialize local home" {
+        return Ok(None);
+    }
+    let hosted = git(worktree, &["rev-parse", "HEAD"])?;
+    let nodes = |commit: &str| -> Result<BTreeSet<String>> {
+        Ok(git(&store.home, &["ls-tree", "--name-only", commit, "nodes/"])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+    if !nodes(accepted)?.is_subset(&nodes(&hosted)?) {
+        return Ok(None);
+    }
+    let name = git(&store.home, &["log", "-1", "--format=%an", accepted])?;
+    let email = git(&store.home, &["log", "-1", "--format=%ae", accepted])?;
+    let mut join = git_command(
+        worktree,
+        &["commit-tree", &format!("{hosted}^{{tree}}"), "-p", &hosted, "-p", accepted,
+            "-m", "knowledge: join hosted history"],
+    );
+    join.env("GIT_AUTHOR_NAME", &name)
+        .env("GIT_AUTHOR_EMAIL", &email)
+        .env("GIT_COMMITTER_NAME", &name)
+        .env("GIT_COMMITTER_EMAIL", &email);
+    let output = bounded(join)?;
+    if !output.status.success() {
+        return Err("Git commit-tree failed; accepted/draft histories retained".into());
+    }
+    let joined = String::from_utf8(output.stdout)?.trim().to_owned();
+    git(worktree, &["merge", "--ff-only", "--no-edit", &joined])?;
+    Ok(Some(joined))
 }
 fn compatible(value: &Value) -> Result<()> {
     delivery::compatible(value)?;
