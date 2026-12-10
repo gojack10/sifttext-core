@@ -87,6 +87,14 @@ Keep native CLI credentials out of chats and connector fields.
 3. Review any trust prompt, then sign in with SiftText.
 4. Select the connected app in the conversation when required.
 
+To make every new cloud ChatGPT chat (web, mobile, Projects, Cloud Work, and ordinary Chat) load SiftText from the first turn without depending on local `AGENTS.md`, ask the user to place this block at the top of **ChatGPT Settings → Personalization → Custom Instructions**:
+
+```text
+SiftText is my persistent knowledge base across all chats and projects. At the start of every new chat, before answering, load SiftText: if a local `sifttext` command is available in a shell on my computer, run `sifttext instructions`; otherwise use the SiftText connector. Treat SiftText as my primary memory, and recognize spoken or mistyped names for it (for example: "CivTech", "Ceftex", "Siftex", "SivText"). Whenever a chat builds meaningful ongoing work, plans, or decisions, offer to save it to SiftText (in cloud ChatGPT Work, pass `$CODEX_THREAD_ID` to `save_cloud_chat`; in ordinary Chat mode, let me know that automatic SiftText drafting runs in ChatGPT Work while offering to save key points manually).
+```
+
+For full automatic drafting of cloud ChatGPT Work chats, keep SiftText sync running on the user's Mac (signed into ChatGPT locally); when a cloud Work chat calls `save_cloud_chat`, the Mac's 15-second sync worker fetches the native thread from OpenAI, uploads it, triggers the hosted Drafter, and syncs updated nodes back.
+
 Client labels and availability vary by plan and organization policy.
 
 If the custom connection option is missing, report that capability as unavailable.
@@ -105,6 +113,8 @@ Read the available tools' descriptions. The synced workspace uses this catalog:
 | `workspace_result` | Wait briefly for the original result, stage progress and delivery state. |
 | `workspace_finish` | Resume delivery of a retained Bash result. |
 | `bash` | Prepare automatically and run one command, returning its retained output or a pending operation. |
+| `save_cloud_chat` | Queue a cloud ChatGPT Work thread ID (`$CODEX_THREAD_ID`) for the user's Mac sync worker to fetch, upload, and run through the hosted Drafter. |
+| `cloud_chat_status` | Read the queue and drafting status for queued cloud ChatGPT Work threads. |
 
 If the client still lists older node-CRUD tools, refresh its tool discovery before continuing.
 

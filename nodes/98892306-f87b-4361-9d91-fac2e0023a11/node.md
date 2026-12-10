@@ -31,6 +31,8 @@ Claude Code uses a user-level CLAUDE.md.
 
 Pi uses APPEND_SYSTEM.md in its agent directory.
 
+ChatGPT cloud chats (web, mobile, Projects, and Cloud Work) use ChatGPT Settings → Personalization → Custom Instructions (separate from Codex's local `AGENTS.md`); see [Connect Hosted MCP](../c5dd1192-f75f-4369-bd9e-852f86b55121/node.md) for the universal ChatGPT Custom Instructions block and connector setup.
+
 For another environment, inspect its available instructions, configuration and documentation. Use web research if needed and available. Resolve this yourself where possible rather than asking the user to explain their tooling.
 
 If you still cannot establish a supported location, explain that limitation plainly and provide the prepared block for the user to place in their persistent instructions. Do not invent a settings path or claim the installation is complete.
