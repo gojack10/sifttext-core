@@ -315,6 +315,11 @@ impl std::error::Error for ReportedCheckFailure {}
 /// Store the exact transcript in the account-scoped checker database, without a model call.
 pub fn upload_trial_chat(bytes: &[u8]) -> Result<Value> {
     let mut access = SyncAccess::checks()?;
+    upload_trial_chat_with(&mut access, bytes)
+}
+
+/// Store the exact transcript using an already-opened verified account access handle.
+pub fn upload_trial_chat_with(access: &mut SyncAccess, bytes: &[u8]) -> Result<Value> {
     let (status, receipt) = access.upload_trial_chat(std::str::from_utf8(bytes)?)?;
     require(status == 200 && receipt["status"] == "trial_chat_uploaded"
         && receipt["sha256"].as_str() == Some(crate::sha256(bytes).as_str())

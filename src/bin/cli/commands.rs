@@ -72,6 +72,8 @@ const GROUPS: &[Group] = &[
             command("trial-upload HOME CHAT_FILE", "Upload this conversation's chat file (128 MiB per file; 5 GB per account)"),
             command("trial-upload HOME CHAT_LINK", "Upload a linked Claude chat as the chat for the next save only"),
             command("trial-preview CHAT_LINK...", "Show each linked Claude chat's title and dates; uploads nothing"),
+            command("cloud-thread list [--all]", "List ChatGPT Work cloud threads using local OpenAI credentials").full_help_only(),
+            command("cloud-thread export THREAD_ID [-o FILE]", "Export a cloud ChatGPT Work thread as Drafter-parseable Codex rollout JSONL").full_help_only(),
             command("accepted REPO [-y]", "Open the checked accepted view"),
             command("advance HOME", "Fast-forward a clean home"),
         ],

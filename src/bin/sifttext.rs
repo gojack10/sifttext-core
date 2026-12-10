@@ -493,6 +493,83 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
             }
             return Ok(());
         }
+        [cmd, sub, rest @ ..] if cmd == "cloud-thread" && sub == "list" => {
+            let include_all = match rest {
+                [] => false,
+                [flag] if flag == "--all" => true,
+                _ => return Err("usage: sifttext cloud-thread list [--all]".into()),
+            };
+            let threads = sifttext_file_graph::openai_cloud_thread::list_threads(include_all)?;
+            let rows: Vec<serde_json::Value> = threads
+                .iter()
+                .map(|t| {
+                    let updated = t
+                        .get("updatedAt")
+                        .and_then(serde_json::Value::as_i64)
+                        .map(sifttext_file_graph::openai_cloud_thread::iso_from_secs);
+                    json!({
+                        "id": t["id"],
+                        "originator": t["originator"],
+                        "updated_at": updated,
+                        "title": t.get("name").or_else(|| t.get("preview")),
+                    })
+                })
+                .collect();
+            json!({"threads": rows, "count": rows.len()})
+        }
+        [cmd, sub, thread_id, rest @ ..] if cmd == "cloud-thread" && sub == "export" => {
+            let mut out_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-o" | "--output" => {
+                        let value = rest
+                            .get(i + 1)
+                            .ok_or("cloud-thread export -o requires an output path")?;
+                        out_path = Some(PathBuf::from(value));
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("unknown cloud-thread export option: {other}").into());
+                    }
+                }
+            }
+            let fetched = sifttext_file_graph::openai_cloud_thread::fetch_thread(thread_id)?;
+            let sha = sifttext_file_graph::sha256(&fetched.rollout_jsonl);
+            let dest = out_path
+                .unwrap_or_else(|| PathBuf::from(format!("chatgpt-cloud-thread-{thread_id}.jsonl")));
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&dest)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(&fetched.rollout_jsonl)?;
+            file.sync_all()?;
+            json!({
+                "status": "exported",
+                "thread_id": fetched.thread_id,
+                "output": dest.display().to_string(),
+                "sha256": sha,
+                "bytes": fetched.rollout_jsonl.len(),
+                "turns": fetched.turn_count,
+                "items": fetched.item_count,
+                "in_progress": fetched.in_progress,
+                "originator": fetched.originator,
+                "title": fetched.title,
+            })
+        }
+        [cmd, ..] if cmd == "cloud-thread" => {
+            return Err(
+                "usage: sifttext cloud-thread list [--all] | sifttext cloud-thread export THREAD_ID [-o FILE]"
+                    .into(),
+            );
+        }
         [cmd, home, chat, rest @ ..] if cmd == "draft" => {
             let home_path = absolute(home)?;
             let mut request_text: Option<String> = None;

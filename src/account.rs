@@ -331,6 +331,20 @@ pub fn http(
     )
 }
 
+pub fn http_with_headers(
+    origin: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Value)> {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let (status, reply) = http_response_with_headers(
+        origin, path, bearer, body, method, None, None, extra_headers,
+    )?;
+    Ok((status, json_response(status, &reply)?))
+}
+
 pub fn http_method(
     origin: &str,
     path: &str,
@@ -702,7 +716,7 @@ impl SyncAccess {
         Self::open(&account_resource()?)
     }
 
-    pub(crate) fn checks_for_sync(sync: &Self) -> Result<Self> {
+    pub fn checks_for_sync(sync: &Self) -> Result<Self> {
         let account = Self::checks()?;
         if let Some(workspace) = sync.credentials.as_ref()
             && workspace.issuer == provider::PRODUCTION_ISSUER

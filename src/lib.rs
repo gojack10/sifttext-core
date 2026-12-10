@@ -88,6 +88,7 @@ pub mod card;
 pub mod checked_publication;
 mod checked_publication_attribution;
 pub mod claude_chat;
+pub mod openai_cloud_thread;
 #[cfg(test)]
 #[path = "../tests/successor/checked_publication.rs"]
 mod checked_publication_tests;

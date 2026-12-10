@@ -1,5 +1,6 @@
 //! Opt-in accepted-knowledge transport. Git is the queue; the journal is custody,
 //! not acceptance evidence. No server, model, session/archive or secret backup.
+mod cloud_pickup;
 mod delivery;
 mod runner;
 mod selection;
@@ -46,6 +47,9 @@ struct State {
     remote_pending: Value,
     #[serde(default)]
     projection: Option<selection::Projection>,
+    /// Non-secret diagnostics from the cloud ChatGPT Work pickup worker.
+    #[serde(default)]
+    cloud_pickup: Option<Value>,
 }
 // Missing ownership in an older journal is unknown, NOT fresh offline consent.
 #[derive(Default, Serialize, Deserialize)]
@@ -436,6 +440,39 @@ impl Exchange {
             return Err("sync download returned no history".into());
         }
         Ok(download)
+    }
+    fn send_with_headers(
+        &self,
+        path: &str,
+        body: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, Value)> {
+        account::http_with_headers(
+            &self.endpoint,
+            path,
+            Some(self.auth.token()?),
+            body.map(|s| ("application/json", s)),
+            extra_headers,
+        )
+    }
+    fn request_optional_with_headers(
+        &mut self,
+        path: &str,
+        body: Option<&Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Option<Value>> {
+        let encoded = body.map(Value::to_string);
+        let mut response = self.send_with_headers(path, encoded.as_deref(), extra_headers)?;
+        if response.0 == 401 {
+            self.auth.renew(&resource()?)?;
+            let remote = checked_response(self.send("/sync/v1/state", None)?)?;
+            self.verify_home(&remote)?;
+            response = self.send_with_headers(path, encoded.as_deref(), extra_headers)?;
+        }
+        if response.0 == 404 {
+            return Ok(None);
+        }
+        Ok(Some(checked_response(response)?))
     }
     fn request(&mut self, path: &str, body: Option<&Value>) -> Result<Value> {
         let encoded = body.map(Value::to_string);
@@ -925,6 +962,12 @@ fn compatible(value: &Value) -> Result<()> {
     Ok(())
 }
 fn cycle(store: &Store, state: &mut State, runtime: &Path) -> Result<()> {
+    if cycle_inner(store, state, runtime, true)? {
+        let _ = cycle_inner(store, state, runtime, false)?;
+    }
+    Ok(())
+}
+fn cycle_inner(store: &Store, state: &mut State, runtime: &Path, run_pickup: bool) -> Result<bool> {
     let policy = selection::settings(&store.home)?;
     if policy.mode != "enabled" {
         return Err("sync disabled; local knowledge unchanged".into());
@@ -947,7 +990,7 @@ fn cycle(store: &Store, state: &mut State, runtime: &Path) -> Result<()> {
         // Server-owned completion is not a client repair or a reason to resend.
         // In particular, don't fetch a just-accepted main while its worker owns
         // the mutation lane, or build another publication on the older baseline.
-        return Ok(());
+        return Ok(false);
     }
     let (reader, accepted) = reader_tips(&store.home)?;
     if reader != accepted {
@@ -1046,7 +1089,21 @@ fn cycle(store: &Store, state: &mut State, runtime: &Path) -> Result<()> {
         &policy,
         runtime,
     )?;
-    store.save(state)
+    store.save(state)?;
+    let needs_resync = if run_pickup {
+        match cloud_pickup::tick(store, state, &mut exchange) {
+            Ok(resync) => resync,
+            Err(err) => {
+                // Cloud pickup failures are non-fatal and must never block ordinary Git sync.
+                state.cloud_pickup = Some(json!({"status": "warning", "error": err.to_string()}));
+                let _ = store.save(state);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    Ok(needs_resync)
 }
 fn retain_selected_error(
     store: &Store,
@@ -1145,7 +1202,7 @@ fn status(store: &Store, state: &State) -> Result<Value> {
         reconciliations.remove(0)
     };
     Ok(
-        json!({"enabled":selection::settings(&store.home)?.mode == "enabled","consent":selection::settings(&store.home)?,"device":state.device,"binding":state.binding,"accepted":accepted,"uploaded_publication":state.uploaded,"hosted_check":state.hosted_check,"publication":state.projection,"reconciliation":pending,"additional_reconciliations":reconciliations,"remote_pending":state.remote_pending,"runner":runner::status(&store.home),"runner_error":runner::error(store)?}),
+        json!({"enabled":selection::settings(&store.home)?.mode == "enabled","consent":selection::settings(&store.home)?,"device":state.device,"binding":state.binding,"accepted":accepted,"uploaded_publication":state.uploaded,"hosted_check":state.hosted_check,"cloud_pickup":state.cloud_pickup,"publication":state.projection,"reconciliation":pending,"additional_reconciliations":reconciliations,"remote_pending":state.remote_pending,"runner":runner::status(&store.home),"runner_error":runner::error(store)?}),
     )
 }
 const REPAIR_INSTRUCTION: &str = "Read repair_guide. Resolve it for the user before using the affected notes while keeping other work moving, asking only if resolution would change meaning or sharing.";
@@ -1265,6 +1322,7 @@ fn initialize(store: &Store) -> Result<State> {
         additional_pending: Vec::new(),
         remote_pending: json!([]),
         projection: None,
+        cloud_pickup: None,
     };
     store.save(&state)?;
     Ok(state)
