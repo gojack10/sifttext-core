@@ -222,38 +222,44 @@ pub(crate) fn maintain_one(tx: &Transaction<'_>, id: &str, title: &str, body: &s
 /// Permissions and boosts remain invocation-local. Only page bodies are decoded.
 pub(crate) fn retrieve_indexed(
     tx: &Transaction<'_>,
-    scope: &BTreeSet<String>,
+    scope: Option<&BTreeSet<String>>,
     boosts: &BTreeMap<String, f64>,
     query: &str,
     limit: usize,
     offset: usize,
     title_weight: f64,
-    restrict_ranking: bool,
 ) -> Result<(i64, Vec<Card>)> {
     let parsed = Query::parse(query);
     let limit = limit.clamp(1, relevance::MAX_LIMIT);
     let mut total = 0;
     let page = if parsed.is_empty() {
-        let permitted = serde_json::to_string(scope)?;
-        total = tx.query_row(
-            "SELECT count(*) FROM search_ids WHERE id IN (SELECT value FROM json_each(?1))",
-            [&permitted],
-            |r| r.get(0),
-        )?;
-        tx.prepare("SELECT rowid FROM search_ids WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC LIMIT ?2 OFFSET ?3")?
-            .query_map(params![permitted,limit as i64,offset as i64], |r| Ok((r.get::<_, i64>(0)?,None,None)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        if let Some(scope) = scope {
+            let permitted = serde_json::to_string(scope)?;
+            total = tx.query_row(
+                "SELECT count(*) FROM search_ids WHERE id IN (SELECT value FROM json_each(?1))",
+                [&permitted],
+                |r| r.get(0),
+            )?;
+            tx.prepare("SELECT rowid FROM search_ids WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC LIMIT ?2 OFFSET ?3")?
+                .query_map(params![permitted, limit as i64, offset as i64], |r| Ok((r.get::<_, i64>(0)?, None, None)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            total = tx.query_row("SELECT count(*) FROM search_ids", [], |r| r.get(0))?;
+            tx.prepare("SELECT rowid FROM search_ids ORDER BY id DESC LIMIT ?1 OFFSET ?2")?
+                .query_map(params![limit as i64, offset as i64], |r| Ok((r.get::<_, i64>(0)?, None, None)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
     } else {
+        // Every row in search_fts carries the single synthetic permitted group
+        // token with zero BM25 weight; intersecting its full-corpus posting list
+        // changes neither candidate membership nor scores.
         let positive = parsed.fts().unwrap();
-        let mut expr = format!(
-            "tags : \"{}\" AND {{title body}} : ({positive})",
-            group_token("permitted")
-        );
+        let mut expr = format!("{{title body}} : ({positive})");
         if let Some(negative) = parsed.not_fts() {
             expr = format!("({expr}) NOT ({negative})");
         }
         let overfetch = ((offset + limit) * 10).max(100) as i64;
-        let permitted = restrict_ranking.then(|| serde_json::to_string(scope)).transpose()?;
+        let permitted = scope.map(serde_json::to_string).transpose()?;
         let scope_filter = if permitted.is_some() {
             "AND rowid IN (SELECT rowid FROM search_ids WHERE id IN (SELECT value FROM json_each(?4)))"
         } else {
@@ -275,21 +281,31 @@ pub(crate) fn retrieve_indexed(
                 Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let hits = candidates
-            .into_iter()
-            .map(|(rowid, bm25)| {
-                let id: String =
-                    tx.query_row("SELECT id FROM search_ids WHERE rowid=?1", [rowid], |r| {
-                        r.get(0)
-                    })?;
-                Ok(relevance::Hit {
+        let hits = if boosts.is_empty() {
+            candidates
+                .into_iter()
+                .map(|(rowid, bm25)| relevance::Hit {
                     rowid,
                     bm25,
-                    boost: *boosts.get(&id).unwrap_or(&1.0),
+                    boost: 1.0,
                     date: None,
                 })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                .collect()
+        } else {
+            let mut id_query = tx.prepare_cached("SELECT id FROM search_ids WHERE rowid=?1")?;
+            candidates
+                .into_iter()
+                .map(|(rowid, bm25)| {
+                    let id: String = id_query.query_row([rowid], |r| r.get(0))?;
+                    Ok(relevance::Hit {
+                        rowid,
+                        bm25,
+                        boost: *boosts.get(&id).unwrap_or(&1.0),
+                        date: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         relevance::page(&hits, limit, offset)
             .results
             .into_iter()
@@ -297,15 +313,25 @@ pub(crate) fn retrieve_indexed(
             .collect()
     };
     let highlight = parsed.highlight();
-    let cards = page.into_iter().map(|(rowid,rank,relevance)| {
-        let (id,title,body): (String,String,String) = tx.query_row(
-            "SELECT i.id,f.title,f.body FROM search_ids AS i JOIN search_fts AS f ON f.rowid=i.rowid WHERE i.rowid=?1",
-            [rowid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        let mut text = card::build(&id,&title,&body,&highlight,300);
-        let shown = text.title.iter().cloned().collect::<Vec<_>>();
-        text.snippet = crate::snippet::select(&[body],&highlight,&shown,300);
-        Ok(Card { text, group: "permitted", rank, relevance })
-    }).collect::<Result<Vec<_>>>()?;
+    let mut card_query = tx.prepare_cached(
+        "SELECT i.id,f.title,f.body FROM search_ids AS i JOIN search_fts AS f ON f.rowid=i.rowid WHERE i.rowid=?1",
+    )?;
+    let cards = page
+        .into_iter()
+        .map(|(rowid, rank, relevance)| {
+            let (id, title, body): (String, String, String) =
+                card_query.query_row([rowid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut text = card::build(&id, &title, &body, &highlight, 300);
+            let shown = text.title.iter().cloned().collect::<Vec<_>>();
+            text.snippet = crate::snippet::select(&[body], &highlight, &shown, 300);
+            Ok(Card {
+                text,
+                group: "permitted",
+                rank,
+                relevance,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok((total, cards))
 }
 

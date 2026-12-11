@@ -17,7 +17,7 @@ pub fn producer_outline(policy: &crate::Policy, store: &std::path::Path, input: 
             ids.push(id.to_owned());
         }
     }
-    let (_, rows) = crate::index::with_current(policy, store, |tx, _| selected_rows(tx, &ids))?;
+    let (_, rows) = crate::index::with_current_read_only(policy, store, |tx, _| selected_rows(tx, &ids))?;
     Ok(crate::lean_render::render(&serde_json::json!({"rows":rows}))? + "\n")
 }
 

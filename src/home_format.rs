@@ -102,6 +102,8 @@ fn recover_allowances(pending: &Pending) -> Result<()> {
 /// rewritten: their owners retain their edits and can reconcile against migrated main.
 pub fn ensure(policy: &Policy, home: &Path) -> Result<()> {
     if !home.join(".git").is_dir() || !home.join("nodes").is_dir() { return Ok(()) }
+    // Already-migrated homes need no subprocess check on every command.
+    if config(home).ok().is_some_and(|settings| complete(&settings)) { return Ok(()) }
     // Source checkouts are not managed knowledge homes.
     if local::reader_git(home, &["symbolic-ref", "--quiet", "HEAD"]).is_ok() { return Ok(()) }
     if complete(&config(home)?) { return Ok(()) }

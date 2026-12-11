@@ -292,6 +292,9 @@ pub(super) fn compile(
     ] {
         put(&tx, key, val)?;
     }
+    if let Some(head) = snapshot.clean_head() {
+        put(&tx, "git_head", head)?;
+    }
     tx.commit()?;
     let mut image = take_image(db, &database)?;
     write_outlines(&mut image, outlines)?;

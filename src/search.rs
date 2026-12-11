@@ -3,6 +3,7 @@ mod packet;
 
 use crate::leviathan_search;
 use crate::{Policy, Result, index, require};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -182,10 +183,9 @@ fn search_with<T>(
 /// rank, then the earlier phrasing, then node ID.
 fn retrieve_phrasings(
     tx: &rusqlite::Transaction<'_>,
-    scope: &BTreeSet<String>,
+    scope: Option<&BTreeSet<String>>,
     request: &Request<'_>,
     queries: &[&str],
-    restrict_ranking: bool,
 ) -> Result<(i64, Vec<leviathan_search::Card>)> {
     let retrieve = |query: &str, limit: usize, offset: usize| {
         leviathan_search::retrieve_indexed(
@@ -196,7 +196,6 @@ fn retrieve_phrasings(
             limit,
             offset,
             request.ranking.title_weight,
-            restrict_ranking,
         )
     };
     if let [query] = queries {
@@ -233,12 +232,22 @@ fn retrieve_phrasings(
         }
     }
     // Exact union count, not the sum of per-query counts or a page-size estimate.
-    let total = if expressions.is_empty() { 0 } else {
-        tx.query_row("SELECT count(*) FROM search_ids
-            WHERE id IN (SELECT value FROM json_each(?1)) AND rowid IN
-            (SELECT rowid FROM search_fts WHERE search_fts MATCH ?2)",
+    let total = if expressions.is_empty() {
+        0
+    } else if let Some(scope) = scope {
+        tx.query_row(
+            "SELECT count(*) FROM search_ids
+             WHERE id IN (SELECT value FROM json_each(?1)) AND rowid IN
+             (SELECT rowid FROM search_fts WHERE search_fts MATCH ?2)",
             rusqlite::params![serde_json::to_string(scope)?, expressions.join(" OR ")],
-            |row| row.get(0))?
+            |row| row.get(0),
+        )?
+    } else {
+        tx.query_row(
+            "SELECT count(*) FROM search_fts WHERE search_fts MATCH ?1",
+            [expressions.join(" OR ")],
+            |row| row.get(0),
+        )?
     };
     let mut ordered: Vec<_> = merged.into_values().collect();
     ordered.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
@@ -253,6 +262,53 @@ fn retrieve_phrasings(
     Ok((total, cards))
 }
 
+fn resolve_under_node(
+    tx: &rusqlite::Transaction<'_>,
+    prefix: &str,
+    local: bool,
+) -> Result<String> {
+    if local {
+        if prefix.is_empty()
+            || prefix.len() > 36
+            || !prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err("UUID prefix absent or ambiguous".into());
+        }
+        let matches: Vec<String> = tx
+            .prepare_cached("SELECT id FROM nodes WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 2")?
+            .query_map(rusqlite::params![prefix, format!("{prefix}g")], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        require(
+            matches.len() == 1 && matches[0].starts_with(prefix),
+            "UUID prefix absent or ambiguous",
+        )?;
+        Ok(matches.into_iter().next().unwrap())
+    } else {
+        let exists: bool = tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1)")?
+            .query_row([prefix], |r| r.get(0))?;
+        require(exists, "UUID prefix absent or ambiguous")?;
+        Ok(prefix.to_owned())
+    }
+}
+
+fn subtree_ids(tx: &rusqlite::Transaction<'_>, root_id: &str) -> Result<BTreeSet<String>> {
+    let mut stmt = tx.prepare_cached(
+        "WITH RECURSIVE subtree(id) AS (
+             SELECT ?1
+             UNION
+             SELECT c.target
+             FROM child_links c
+             JOIN subtree s ON c.source = s.id
+             WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.id = c.target)
+         )
+         SELECT id FROM subtree",
+    )?;
+    Ok(stmt
+        .query_map([root_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn indexed_search<T>(
     policy: &Policy,
     request: &Request<'_>,
@@ -260,57 +316,27 @@ fn indexed_search<T>(
     local: bool,
     mut project: impl FnMut(Outcome, &rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    Ok(index::with_current(policy, request.store, |tx, version| {
-            // Compact hierarchy only; bodies/record JSON are decoded for results
-            // and requested ancestor context, never the complete corpus.
-            let children: BTreeMap<String, Vec<String>> = tx
-                .prepare("SELECT id,children FROM nodes ORDER BY id")?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .map(|row| {
-                    let (id, children) = row?;
-                    Ok((id, serde_json::from_str(&children)?))
-                })
-                .collect::<Result<_>>()?;
-            let mut scope = BTreeSet::new();
-            if let Some(prefix) = request.under_node_id {
-                let matches: Vec<_> = children
-                    .keys()
-                    .filter(|id| {
-                        if local {
-                            !prefix.is_empty() && id.starts_with(prefix)
-                        } else {
-                            id.as_str() == prefix
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                require(matches.len() == 1, "UUID prefix absent or ambiguous")?;
-                let mut pending = matches;
-                while let Some(id) = pending.pop() {
-                    if !children.contains_key(&id) || !scope.insert(id.clone()) {
-                        continue;
-                    }
-                    pending.extend(children[&id].iter().cloned());
-                }
-            } else {
-                scope.extend(children.keys().cloned());
-            }
-            if !local {
-                scope.retain(|id| request.readable_ids.contains(id));
-            }
+    Ok(index::with_current_read_only(policy, request.store, |tx, version| {
             // Only unrestricted local callers can rank the entire index directly.
-            let restrict_ranking = !local || request.under_node_id.is_some();
-            let (total, cards) = retrieve_phrasings(tx, &scope, request, queries, restrict_ranking)?;
-            let mut parents = BTreeMap::new();
-            for (parent, children) in &children {
-                for child in children {
-                    parents.insert(child.as_str(), parent.as_str());
+            // Scoped/filtered callers resolve only the requested branch through
+            // covering indexes instead of scanning the inline `nodes` table.
+            let scope = match request.under_node_id {
+                Some(prefix) => {
+                    let root_id = resolve_under_node(tx, prefix, local)?;
+                    let mut ids = subtree_ids(tx, &root_id)?;
+                    if !local {
+                        ids.retain(|id| request.readable_ids.contains(id));
+                    }
+                    Some(ids)
                 }
-            }
+                None if !local => Some(request.readable_ids.clone()),
+                None => None,
+            };
+            let (total, cards) = retrieve_phrasings(tx, scope.as_ref(), request, queries)?;
             let root = std::fs::canonicalize(request.store)?;
-            let make_hit = |id: &str, matching_excerpt: Option<String>| -> Result<Hit> {
-                let record: String =
-                    tx.query_row("SELECT record FROM nodes WHERE id=?1", [id], |r| r.get(0))?;
+            let mut record_query = tx.prepare_cached("SELECT record FROM nodes WHERE id=?1")?;
+            let mut make_hit = |id: &str, matching_excerpt: Option<String>| -> Result<Hit> {
+                let record: String = record_query.query_row([id], |r| r.get(0))?;
                 let row: Value = serde_json::from_str(&record)?;
                 let status = row["status"].as_str().ok_or("invalid indexed status")?;
                 let reason = match status {
@@ -335,12 +361,35 @@ fn indexed_search<T>(
                 .iter()
                 .map(|c| make_hit(&c.text.id, c.text.snippet.clone()))
                 .collect::<Result<Vec<_>>>()?;
+            let mut parent_query = tx.prepare_cached(
+                "SELECT c.source
+                 FROM child_links c
+                 WHERE c.target = ?1
+                   AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = c.source)
+                 ORDER BY c.source DESC
+                 LIMIT 1",
+            )?;
+            let mut parent_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let mut ancestor_cache: BTreeMap<String, serde_json::Map<String, Value>> =
+                BTreeMap::new();
             let mut rows = Vec::new();
             for (rank, hit) in hits.iter().enumerate() {
-                let mut chain = vec![hit.id.as_str()];
-                let mut seen = BTreeSet::from([hit.id.as_str()]);
-                while let Some(parent) = parents.get(chain.last().unwrap()) {
-                    if !children.contains_key(*parent) || !seen.insert(*parent) {
+                let mut chain = vec![hit.id.clone()];
+                let mut seen = BTreeSet::from([hit.id.clone()]);
+                loop {
+                    let current = chain.last().unwrap();
+                    let parent = if let Some(cached) = parent_cache.get(current) {
+                        cached.clone()
+                    } else {
+                        let found: Option<String> =
+                            parent_query.query_row([current], |r| r.get(0)).optional()?;
+                        parent_cache.insert(current.clone(), found.clone());
+                        found
+                    };
+                    let Some(parent) = parent else {
+                        break;
+                    };
+                    if !seen.insert(parent.clone()) {
                         break;
                     }
                     chain.push(parent);
@@ -351,13 +400,18 @@ fn indexed_search<T>(
                         let mut row = serde_json::to_value(hit)?.as_object().unwrap().clone();
                         row.insert("match".into(), Value::Bool(true));
                         row
-                    } else if local || request.readable_ids.contains(id) {
-                        let mut row = serde_json::to_value(make_hit(id, None)?)?
-                            .as_object()
-                            .unwrap()
-                            .clone();
-                        row.remove("path");
-                        row
+                    } else if local || request.readable_ids.contains(&id) {
+                        if let Some(cached) = ancestor_cache.get(&id) {
+                            cached.clone()
+                        } else {
+                            let mut row = serde_json::to_value(make_hit(&id, None)?)?
+                                .as_object()
+                                .unwrap()
+                                .clone();
+                            row.remove("path");
+                            ancestor_cache.insert(id.clone(), row.clone());
+                            row
+                        }
                     } else {
                         serde_json::json!({"unavailable":true})
                             .as_object()
@@ -369,6 +423,8 @@ fn indexed_search<T>(
                     rows.push(Value::Object(row));
                 }
             }
+            drop(parent_query);
+            drop(record_query);
             let path_template = root
                 .join("nodes/{id}/node.md")
                 .to_str()

@@ -264,6 +264,9 @@ pub(super) fn refresh(
     }
     let version = format!("{:x}", build.version.finalize());
     put(&tx, "git_tree", tree)?;
+    if let Some(head) = snapshot.clean_head() {
+        put(&tx, "git_head", head)?;
+    }
     put(&tx, "source_count", &build.count.to_string())?;
     work.source_rows_examined = build.count as u64;
     work.source_rows_changed = build.count as u64;

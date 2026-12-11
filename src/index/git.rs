@@ -108,6 +108,115 @@ fn checked_output(command: std::process::Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Checkpoint {
+    Never,
+    IfMissing,
+    Always,
+}
+
+pub(super) fn attested_clean_main() -> Option<String> {
+    let value = std::env::var("SIFTTEXT_ASSUME_CLEAN_MAIN").ok()?;
+    (value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(value)
+}
+
+fn index_path(root: &Path) -> Option<PathBuf> {
+    let dotgit = root.join(".git");
+    let meta = fs::symlink_metadata(&dotgit).ok()?;
+    if meta.is_dir() {
+        return Some(dotgit.join("index"));
+    }
+    if meta.is_file() {
+        let text = fs::read_to_string(&dotgit).ok()?;
+        let dir = text.trim().strip_prefix("gitdir:")?.trim();
+        let path = Path::new(dir);
+        return Some(if path.is_absolute() {
+            path.join("index")
+        } else {
+            root.join(path).join("index")
+        });
+    }
+    None
+}
+
+pub fn git_index_has_untracked_cache(data: &[u8]) -> bool {
+    if data.len() < 32 || &data[..4] != b"DIRC" {
+        return true;
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !matches!(version, 2..=4) {
+        return true;
+    }
+    let entries = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..entries {
+        if pos + 62 > data.len() {
+            return true;
+        }
+        let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
+        let extended = version >= 3 && (flags & 0x4000) != 0;
+        let mut cursor = pos + if extended { 64 } else { 62 };
+        if cursor > data.len() {
+            return true;
+        }
+        if version == 4 {
+            while cursor < data.len() {
+                let byte = data[cursor];
+                cursor += 1;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            let Some(nul) = data.get(cursor..).and_then(|s| s.iter().position(|&b| b == 0)) else {
+                return true;
+            };
+            pos = cursor + nul + 1;
+        } else {
+            let Some(nul) = data.get(cursor..).and_then(|s| s.iter().position(|&b| b == 0)) else {
+                return true;
+            };
+            let entry_len = (cursor - pos) + nul + 1;
+            let pad = (8 - (entry_len % 8)) % 8;
+            pos = match pos.checked_add(entry_len).and_then(|p| p.checked_add(pad)) {
+                Some(next) => next,
+                None => return true,
+            };
+        }
+    }
+    let limit = data.len().saturating_sub(20);
+    while pos + 8 <= limit {
+        let sig = &data[pos..pos + 4];
+        let len =
+            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+        if sig == b"UNTR" {
+            return true;
+        }
+        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(len)) else {
+            return true;
+        };
+        if next > data.len() {
+            return true;
+        }
+        pos = next;
+    }
+    false
+}
+
+pub(super) fn index_has_untracked_cache(root: &Path) -> bool {
+    let Some(path) = index_path(root) else {
+        return true;
+    };
+    let Ok(data) = fs::read(path) else {
+        return true;
+    };
+    git_index_has_untracked_cache(&data)
+}
+
 pub(super) fn native_monitor_enabled(root: &Path) -> bool {
     cfg!(target_os = "macos")
         && fs::symlink_metadata(root.join(".git")).is_ok_and(|entry| entry.is_dir())
@@ -173,11 +282,17 @@ fn cached_changed_paths(root: &Path, monitor: Option<bool>, save_checkpoint: boo
     Ok(scoped)
 }
 
-fn changed_paths(root: &Path, native_monitor: bool, save_checkpoint: bool) -> Result<Vec<u8>> {
+fn changed_paths(root: &Path, native_monitor: bool, checkpoint: Checkpoint) -> Result<Vec<u8>> {
     // An inactive built-in monitor would start a daemon from inside status.
     let running = native_monitor && crate::local::reader_git(root, &["fsmonitor--daemon", "status"]).is_ok();
     let monitor = native_monitor.then_some(running);
-    let error = match cached_changed_paths(root, monitor, running && save_checkpoint) {
+    // Persist Git's untracked cache on Linux and macOS without requiring fsmonitor.
+    let save_checkpoint = match checkpoint {
+        Checkpoint::Always => true,
+        Checkpoint::IfMissing => !index_has_untracked_cache(root),
+        Checkpoint::Never => false,
+    };
+    let error = match cached_changed_paths(root, monitor, save_checkpoint) {
         Ok(status) => return Ok(status),
         Err(error) => error,
     };
@@ -193,27 +308,153 @@ fn changed_paths(root: &Path, native_monitor: bool, save_checkpoint: bool) -> Re
     checked_output(command)
 }
 
+fn is_exact_head_bytes(bytes: &[u8], expected_head: &str) -> bool {
+    bytes.len() == expected_head.len() + 1
+        && bytes.starts_with(expected_head.as_bytes())
+        && bytes[expected_head.len()] == b'\n'
+}
+
+fn attested_head_matches(root: &Path, expected_head: &str) -> bool {
+    let dotgit = root.join(".git");
+    if !fs::symlink_metadata(&dotgit).is_ok_and(|entry| entry.is_dir())
+        || dotgit.join("commondir").exists()
+        || dotgit.join("reftable").exists()
+    {
+        return false;
+    }
+    let Ok(head) = crate::read_regular(&dotgit.join("HEAD")) else {
+        return false;
+    };
+    if is_exact_head_bytes(&head, expected_head) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(&head) else {
+        return false;
+    };
+    let Some(ref_name) = text.strip_prefix("ref: ").and_then(|s| s.strip_suffix('\n')) else {
+        return false;
+    };
+    if !ref_name.starts_with("refs/heads/") || ref_name.contains('\0') {
+        return false;
+    }
+    let parts: Vec<_> = ref_name.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return false;
+    }
+    let mut path = dotgit;
+    for dir in &parts[..parts.len() - 1] {
+        path.push(dir);
+        if crate::real_dir(&path).is_err() {
+            return false;
+        }
+    }
+    path.push(parts[parts.len() - 1]);
+    crate::read_regular(&path).is_ok_and(|bytes| is_exact_head_bytes(&bytes, expected_head))
+}
+
 pub(super) struct Snapshot {
     pub identity: String,
     pub repo: PathBuf,
+    head: Option<String>,
     tree: String,
     changes: BTreeMap<PathBuf, Option<Source>>,
-    native_monitor: bool,
+    native_monitor: Option<bool>,
+    attested_head: Option<String>,
+    attested_direct: bool,
 }
 impl Snapshot {
-    pub fn read(root: &Path, native_monitor: bool, save_checkpoint: bool) -> Result<Self> {
-        let discovery = crate::local::reader_git(root, &["rev-parse", "--show-toplevel", "HEAD^{tree}"])?;
-        let (top, tree) = discovery.split_once('\n').ok_or("missing Git source root")?;
+    /// Zero-subprocess fast path for a main checkout (detached or loose branch
+    /// ref) whose Git HEAD file matches `expected_head` and whose prepared
+    /// `index.sqlite` already records that exact clean commit and tree. Any
+    /// mismatch (including packed refs or linked worktrees) returns `Ok(None)`
+    /// so the caller falls back to Git resolution and, if needed, full status.
+    pub fn try_attested_head(
+        root: &Path,
+        expected_head: &str,
+        connection: &Connection,
+    ) -> Result<Option<Self>> {
+        if !attested_head_matches(root, expected_head) {
+            return Ok(None);
+        }
+        let has_meta: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_meta {
+            return Ok(None);
+        }
+        let read_meta = |key: &str| -> Result<Option<String>> {
+            Ok(connection
+                .query_row("SELECT value FROM metadata WHERE key=?1", [key], |r| r.get(0))
+                .optional()?)
+        };
+        if read_meta("git_head")?.as_deref() != Some(expected_head) {
+            return Ok(None);
+        }
+        let Some(tree) = read_meta("git_tree")?.filter(|t| valid_oid(t)) else {
+            return Ok(None);
+        };
+        let identity = crate::sha256(tree.as_bytes());
+        if read_meta("git_working")?.as_deref() != Some(identity.as_str()) {
+            return Ok(None);
+        }
+        if !attested_head_matches(root, expected_head) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            identity,
+            repo: root.to_owned(),
+            head: Some(expected_head.to_owned()),
+            tree,
+            changes: BTreeMap::new(),
+            native_monitor: None,
+            attested_head: Some(expected_head.to_owned()),
+            attested_direct: true,
+        }))
+    }
+
+    pub fn read(root: &Path, checkpoint: Checkpoint, attested_clean: Option<&str>) -> Result<Self> {
+        Self::read_with_monitor(root, None, checkpoint, attested_clean)
+    }
+
+    fn read_with_monitor(
+        root: &Path,
+        known_monitor: Option<bool>,
+        checkpoint: Checkpoint,
+        attested_clean: Option<&str>,
+    ) -> Result<Self> {
+        let discovery = crate::local::reader_git(root, &["rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"])?;
+        let mut lines = discovery.lines();
+        let top = lines.next().ok_or("missing Git source root")?;
+        let head = lines.next().ok_or("missing Git HEAD identity")?;
+        let tree = lines.next().ok_or("missing Git tree identity")?;
+        require(lines.next().is_none(), "malformed Git source root")?;
         require(fs::canonicalize(top)? == root, "knowledge view must be its Git root")?;
+        require(valid_oid(head), "invalid Git HEAD identity")?;
         require(valid_oid(tree), "invalid Git tree identity")?;
+        let head = head.to_owned();
         let tree = tree.to_owned();
+        // Only a main checkout (own .git directory, never a linked draft worktree)
+        // may use the opt-in attested-clean fast path.
+        let allow_attested = attested_clean.is_some()
+            && fs::symlink_metadata(root.join(".git")).is_ok_and(|entry| entry.is_dir());
+        let attested_head = allow_attested
+            .then_some(head.as_str())
+            .filter(|actual| attested_clean == Some(*actual))
+            .map(str::to_owned);
         // The guest publisher sealed this detached source *and its Git directory*
         // on the read-only work disk. The receipt is private to that mount epoch;
         // it cannot be reused after thaw or by an ordinary working-tree query.
         let epoch = crate::node_links::sealed_workspace(root)
             .then(|| Path::new(crate::node_links::EPOCH).join("clean-tree"));
-        let known = epoch.as_ref().is_some_and(|p| fs::read_to_string(p).ok().as_ref() == Some(&tree));
-        let status = if known { Vec::new() } else { changed_paths(root, native_monitor, save_checkpoint)? };
+        let known_sealed = epoch.as_ref().is_some_and(|p| fs::read_to_string(p).ok().as_ref() == Some(&tree));
+        let (status, native_monitor) = if attested_head.is_some() || known_sealed {
+            (Vec::new(), known_monitor)
+        } else {
+            let native_monitor = known_monitor.unwrap_or_else(|| native_monitor_enabled(root));
+            (changed_paths(root, native_monitor, checkpoint)?, Some(native_monitor))
+        };
         let mut changes = BTreeMap::new();
         let mut hash = Sha256::new();
         hash.update(tree.as_bytes());
@@ -234,10 +475,36 @@ impl Snapshot {
             changes.insert(path, source);
         }
         // A concurrent checkout is a retry, not a different baseline for this capture.
-        if crate::local::reader_git(root, &["rev-parse", "--verify", "HEAD^{tree}"])? != tree {
-            return Err(super::Refusal::changed_source().into());
+        // Attested-clean reads resolved HEAD and HEAD^{tree} atomically without an
+        // intervening status scan and re-verify HEAD after the query in unchanged().
+        if attested_head.is_none() {
+            let after = crate::local::reader_git(root, &["rev-parse", "HEAD", "HEAD^{tree}"])?;
+            let mut after_lines = after.lines();
+            let (Some(after_head), Some(after_tree), None) =
+                (after_lines.next(), after_lines.next(), after_lines.next())
+            else {
+                return Err(super::Refusal::changed_source().into());
+            };
+            if after_head != head || after_tree != tree {
+                return Err(super::Refusal::changed_source().into());
+            }
         }
-        Ok(Self { identity: format!("{:x}", hash.finalize()), repo: root.to_owned(), tree, changes, native_monitor })
+        Ok(Self {
+            identity: format!("{:x}", hash.finalize()),
+            repo: root.to_owned(),
+            head: Some(head),
+            tree,
+            changes,
+            native_monitor,
+            attested_head,
+            attested_direct: false,
+        })
+    }
+    pub(super) fn is_attested_clean(&self) -> bool {
+        self.attested_head.is_some()
+    }
+    pub(super) fn clean_head(&self) -> Option<&str> {
+        self.changes.is_empty().then_some(self.head.as_deref()).flatten()
     }
     pub(super) fn clean_tree(&self) -> Option<&str> {
         self.changes.is_empty().then_some(self.tree.as_str())
@@ -247,7 +514,21 @@ impl Snapshot {
             .map(|(_, version)| version)
     }
     pub fn unchanged(&self) -> Result<bool> {
-        match Self::read(&self.repo, self.native_monitor, false) {
+        if let Some(expected_head) = &self.attested_head {
+            if self.attested_direct {
+                return Ok(attested_head_matches(&self.repo, expected_head));
+            }
+            let discovery = match crate::local::reader_git(&self.repo, &["rev-parse", "HEAD", "HEAD^{tree}"]) {
+                Ok(discovery) => discovery,
+                Err(_) => return Ok(false),
+            };
+            let mut lines = discovery.lines();
+            let (Some(head), Some(tree), None) = (lines.next(), lines.next(), lines.next()) else {
+                return Ok(false);
+            };
+            return Ok(head == expected_head && tree == self.tree);
+        }
+        match Self::read_with_monitor(&self.repo, self.native_monitor, Checkpoint::Never, None) {
             Ok(after) => Ok(after.identity == self.identity),
             Err(error) if super::Refusal::is_changed_source(error.as_ref()) => Ok(false),
             Err(error) => Err(error),

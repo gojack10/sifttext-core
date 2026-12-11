@@ -2,7 +2,8 @@
 mod current;
 mod git;
 pub(crate) mod residue;
-pub(crate) use current::{cached, refresh_current, retire_host_index, with_current};
+pub(crate) use current::{cached, refresh_current, retire_host_index, with_current, with_current_read_only};
+pub use git::git_index_has_untracked_cache;
 use crate::{Policy, Result, require, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,7 +275,7 @@ pub fn outline(policy: &Policy, path: &Path, id: &str, full: bool) -> Result<Str
 pub fn outline_with_limit(
     policy: &Policy, path: &Path, id: &str, coverage: crate::outline_rows::Coverage, limit: Option<usize>,
 ) -> Result<crate::outlines::Outline> {
-    Ok(with_current(policy, path, |tx, version| {
+    Ok(with_current_read_only(policy, path, |tx, version| {
         crate::outlines::indexed_outline(tx, id, coverage, version, limit)
     })?.1)
 }

@@ -1,5 +1,5 @@
 //! Git discovers working changes; immutable objects and unchanged derived rows are reused.
-use super::git::{Objects, Snapshot, Source, include_parents, native_monitor_enabled};
+use super::git::{Checkpoint, Objects, Snapshot, Source, attested_clean_main, include_parents};
 use super::{identity, processing_identity, working_path};
 use crate::{Policy, Result, require};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, types::ValueRef};
@@ -877,6 +877,11 @@ fn refresh(
         put(&tx, "source_version_algorithm", crate::source_version::ALGORITHM)?;
         put(&tx, "processing", processing_identity())?;
         put(&tx, "git_working", &snapshot.identity)?;
+        if let Some(head) = snapshot.clean_head() {
+            put(&tx, "git_head", head)?;
+        } else {
+            tx.execute("DELETE FROM metadata WHERE key='git_head'", [])?;
+        }
         let tx = if fresh_rollback {
             // No compatible schema, version or ready marker is visible until
             // the durable bulk transaction is complete and WAL is active.
@@ -907,7 +912,7 @@ pub(crate) fn repair(policy: &Policy, path: &Path) -> Result<(String, i64)> {
         setup(&connection, false)?;
         let tx = connection.transaction()?;
         put(&tx, "artifacts_ready", "0")?;
-        tx.execute("DELETE FROM metadata WHERE key IN ('schema','git_tree')", [])?;
+        tx.execute("DELETE FROM metadata WHERE key IN ('schema','git_tree','git_head')", [])?;
         tx.commit()?;
     }
     prepare(policy, &root, None)
@@ -918,7 +923,7 @@ pub(crate) fn repair(policy: &Policy, path: &Path) -> Result<(String, i64)> {
 pub(crate) fn prepare(
     _policy: &Policy, path: &Path, donor: Option<&Path>,
 ) -> Result<(String, i64)> {
-    with_source(path, donor, None, true, false, false, |tx, _| {
+    with_source(path, donor, None, true, false, false, false, |tx, _| {
         Ok(tx.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?)
     })
 }
@@ -933,13 +938,24 @@ pub(crate) fn with_current<T>(
     with_current_from(policy, path, None, query)
 }
 
+/// Read-only retrieval for `search`, `outline`, and `instructions` that honors
+/// an opt-in `SIFTTEXT_ASSUME_CLEAN_MAIN=<40-hex-sha>` attestation when HEAD
+/// matches and the prepared index is already current for that clean commit.
+pub(crate) fn with_current_read_only<T>(
+    _policy: &Policy,
+    path: &Path,
+    query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
+) -> Result<(String, T)> {
+    with_source(path, None, None, false, true, false, true, query)
+}
+
 pub(crate) fn with_current_from<T>(
     _policy: &Policy,
     path: &Path,
     prepared: Option<&Path>,
     query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
 ) -> Result<(String, T)> {
-    with_source(path, prepared, None, false, true, false, query)
+    with_source(path, prepared, None, false, true, false, false, query)
 }
 
 /// Reader advance needs completed derived state, not a query over mutable rows.
@@ -949,11 +965,11 @@ pub(crate) fn with_current_from<T>(
 pub(crate) fn refresh_current(
     path: &Path, prepared: Option<&Path>, accepted: Option<(&str, &str)>,
 ) -> Result<String> {
-    Ok(with_source(path, prepared, accepted, false, false, false, |_, _| Ok(()))?.0)
+    Ok(with_source(path, prepared, accepted, false, false, false, false, |_, _| Ok(()))?.0)
 }
 
 pub(super) fn prepare_node_links(path: &Path) -> Result<()> {
-    with_source(path, None, None, true, false, true, |_, _| Ok(()))?;
+    with_source(path, None, None, true, false, true, false, |_, _| Ok(()))?;
     Ok(())
 }
 
@@ -967,7 +983,7 @@ pub(super) fn invalidate_node_links(path: &Path) -> Result<()> {
 fn with_source<T>(
     path: &Path, prepared: Option<&Path>,
     accepted: Option<(&str, &str)>, prepare: bool, verify_query: bool,
-    prepare_links: bool,
+    prepare_links: bool, allow_attested_clean: bool,
     mut query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
 ) -> Result<(String, T)> {
     let mut work = Work::default();
@@ -1001,23 +1017,56 @@ fn with_source<T>(
     let database_id = identity(&database)?;
     let donor = prepared.and_then(|p| donor(p).ok());
     let node_links = prepare_links || crate::node_links::enabled(&root)?;
-    let native_monitor = native_monitor_enabled(&root);
-    let mut save_checkpoint = native_monitor && prepare && meta(&connection, "version")?.is_none();
+    let mut attested_clean = (allow_attested_clean && !prepare)
+        .then(attested_clean_main)
+        .flatten();
+    let mut checkpoint = if readonly {
+        Checkpoint::Never
+    } else if prepare || !verify_query {
+        Checkpoint::Always
+    } else {
+        Checkpoint::IfMissing
+    };
     for _ in 0..4 {
         let packet = if prepare_links && crate::node_links::sealed_workspace(&root) {
             require(private.is_some() && donor.is_none(), "sealed build needs an empty private index")?;
             Some(packet.take().ok_or("sealed checkout changed during its private build")?)
         } else { None };
-        let snapshot = match Snapshot::read(&root, native_monitor, std::mem::take(&mut save_checkpoint)) {
-            Ok(snapshot) => snapshot,
-            Err(error) if super::Refusal::is_changed_source(error.as_ref()) => continue,
-            Err(error) => return Err(error),
+        let step_checkpoint = if attested_clean.is_some() {
+            checkpoint
+        } else {
+            std::mem::replace(&mut checkpoint, Checkpoint::Never)
         };
+        let fast_snapshot = match attested_clean.as_deref() {
+            Some(expected_head) => Snapshot::try_attested_head(&root, expected_head, &connection)?,
+            None => None,
+        };
+        let snapshot = match fast_snapshot {
+            Some(snapshot) => snapshot,
+            None => match Snapshot::read(&root, step_checkpoint, attested_clean.as_deref()) {
+                Ok(snapshot) => snapshot,
+                Err(error) if super::Refusal::is_changed_source(error.as_ref()) => {
+                    attested_clean = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if !snapshot.is_attested_clean() {
+            checkpoint = Checkpoint::Never;
+        }
         let mut refresh_lock = None;
         let tx = connection.transaction()?;
         require(prepare || (compatible(&tx)? && crate::outlines::indexed_current(&tx)?),
             &preparation_required(&root))?;
         let tx = if current(&tx, &snapshot, node_links)?.is_none() {
+            if snapshot.is_attested_clean() {
+                // Never refresh or stamp the index under an unverified clean
+                // assumption; retry immediately with full Git status discovery.
+                drop(tx);
+                attested_clean = None;
+                continue;
+            }
             if readonly {
                 return Err("knowledge index needs refresh in a writable environment".into());
             }
@@ -1043,7 +1092,10 @@ fn with_source<T>(
         tx.commit()?;
         // Real queries retain their post-query source barrier. Ensure-only
         // callers have no intervening query work; refresh already checked it.
-        if verify_query && !snapshot.unchanged()? { continue }
+        if verify_query && !snapshot.unchanged()? {
+            attested_clean = None;
+            continue;
+        }
         let observer = if readonly {
             open_readonly_cache(active)?
         } else {
