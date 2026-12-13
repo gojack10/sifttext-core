@@ -345,7 +345,7 @@ pub fn http_with_headers(
     Ok((status, json_response(status, &reply)?))
 }
 
-pub fn http_method(
+pub(crate) fn http_method(
     origin: &str,
     path: &str,
     bearer: Option<&str>,
@@ -1223,7 +1223,7 @@ fn login(store: &Store, provider: &provider::Provider, resource: &str, combined:
     result
 }
 
-pub fn guide_path() -> Result<PathBuf> {
+pub(crate) fn guide_path() -> Result<PathBuf> {
     let path = crate::local::runtime()?.join("nodes/12e1e893-b0ab-4f82-b0db-37de70b95034/node.md");
     if !path.is_file() {
         return Err("installed account/sync guide missing; preserve local knowledge and repair the package".into());
@@ -1247,7 +1247,7 @@ fn show_account(account: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn managed() -> bool {
+pub(crate) fn managed() -> bool {
     std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET").is_some()
 }
 

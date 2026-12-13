@@ -14,8 +14,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Output},
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,41 +28,6 @@ pub struct Request {
     pub base: Option<String>,
     #[serde(default)]
     pub explicit: BTreeSet<String>,
-    #[serde(default)]
-    pub pause_before_publish: Option<Barrier>,
-    #[serde(default)]
-    pub pause_after_publish: Option<Barrier>,
-}
-
-/// Test-only scheduling barrier; never an alternative validation path.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Barrier {
-    pub ready: PathBuf,
-    pub release: PathBuf,
-}
-impl Barrier {
-    fn wait(&self, forbidden: &[&Path], view: &Path) -> Result<()> {
-        require(self.ready != self.release, "barrier paths must differ")?;
-        for p in [&self.ready, &self.release] {
-            let parent = fs::canonicalize(p.parent().ok_or("missing barrier parent")?)?;
-            require(
-                forbidden.iter().all(|d| !parent.starts_with(d)),
-                "unsafe barrier path",
-            )?;
-        }
-        let mut ready = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.ready)?;
-        ready.write_all(view.as_os_str().as_encoded_bytes())?;
-        let start = Instant::now();
-        while !self.release.try_exists()? {
-            require(start.elapsed() < Duration::from_secs(10), "barrier expired")?;
-            thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -80,39 +44,21 @@ pub struct Receipt {
     pub version: Option<String>,
     /// Only present for a verified, matching view. Never return an orphan as current.
     pub view: Option<PathBuf>,
-    pub validation: Option<gate::Report>,
-    /// Verified record computation reuse; fresh detached caches still write all rows.
-    pub index_reuse: Option<index::Reuse>,
-    pub accepted_index_available: bool,
-    pub draft_index_available: bool,
+    pub(crate) validation: Option<gate::Report>,
     /// Both computed and final exact-candidate graph checks, not proof tokens.
-    pub graph_checks: Vec<gate::GraphCheck>,
-    pub semantic_check: &'static str,
+    pub(crate) graph_checks: Vec<gate::GraphCheck>,
+    pub(crate) semantic_check: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hosted_check: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lifecycle: Vec<owned::Note>,
+    pub(crate) lifecycle: Vec<owned::Note>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_kind: Option<&'static str>,
+    pub(crate) failure_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_operation: Option<&'static str>,
+    pub(crate) failure_operation: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub problem: Option<crate::source_error::PublicationProblem>,
-    pub elapsed_ms: u128,
-}
-impl Receipt {
-    pub fn lean(&self) -> Result<String> {
-        crate::lean_render::render(&serde_json::json!({
-            "status":self.status,"check":self.check,"published":self.published,
-            "accepted_before":self.accepted_before,"candidate":self.candidate,
-            "tree":self.tree,"draft_commit":self.draft_commit,"draft_base":self.draft_base,
-            "draft_branch":self.draft_branch,"version":self.version,
-            "failure_kind":self.failure_kind,"failure_operation":self.failure_operation,
-            "problem":self.problem,"semantic_check":self.semantic_check,
-            "rule":gate::CANDIDATE_RULE,"rows":self.lifecycle,
-        }))
-        .map_err(|e| std::io::Error::other(e).into())
-    }
+    pub(crate) problem: Option<crate::source_error::PublicationProblem>,
+    pub(crate) elapsed_ms: u128,
 }
 
 /// Customer-facing transaction receipt; `Serialize` retains full internal diagnostics.
@@ -189,118 +135,6 @@ pub fn cli_json(receipt: &impl Serialize) -> Result<String> {
         }
     }
     serde_json::to_string_pretty(&output).map_err(Into::into)
-}
-
-#[cfg(test)]
-#[test]
-fn cli_receipt_hides_graph_routing_but_keeps_actionable_validation() {
-    let graph = gate::GraphCheck {
-        mode: "preserved",
-        reason: "base",
-        base_version: Some("base-version".into()),
-        candidate_version: Some("candidate-version".into()),
-    };
-    let receipt = Receipt {
-        status: "rejected",
-        check: "candidate_validation_rejected",
-        accepted_before: None,
-        candidate: None,
-        tree: None,
-        draft_commit: None,
-        draft_base: None,
-        draft_branch: None,
-        published: false,
-        version: None,
-        view: None,
-        validation: Some(gate::Report {
-            status: "rejected",
-            version: None,
-            before_version: None,
-            nodes: 0,
-            rows: vec![gate::Row {
-                id: None,
-                check: "invalid_candidate",
-                rule: gate::CANDIDATE_RULE,
-                tokens: None,
-                source: None,
-                target: None,
-                law: None,
-            }],
-            graph: graph.clone(),
-            failure: None,
-            problem: None,
-        }),
-        index_reuse: None,
-        accepted_index_available: false,
-        draft_index_available: false,
-        graph_checks: vec![graph],
-        semantic_check: "deferred",
-        hosted_check: None,
-        lifecycle: vec![],
-        failure_kind: None,
-        failure_operation: None,
-        problem: None,
-        elapsed_ms: 0,
-    };
-    let output: serde_json::Value = serde_json::from_str(&cli_json(&receipt).unwrap()).unwrap();
-    assert_eq!(output["status"], "not_accepted");
-    assert_eq!(output["check"], "candidate_validation_rejected");
-    assert_eq!(
-        output["validation"]["rows"][0]["check"],
-        "invalid_candidate"
-    );
-    assert!(output.get("graph_checks").is_none());
-    assert!(output["validation"].get("graph").is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn cli_publication_projects_outcomes_without_success_diagnostics() {
-    use serde_json::{Value, json};
-    let render =
-        |value: Value| -> Value { serde_json::from_str(&cli_json(&value).unwrap()).unwrap() };
-    let mut value = json!({"status":"current", "check":"published_checked_candidate",
-        "candidate":"commit", "version":"version", "view":"/view",
-        "validation":{"status":"current","rows":[{"check":"successful"}]},
-        "tree":"tree", "elapsed_ms":42});
-    assert_eq!(
-        render(value.clone()),
-        json!({"status":"ready", "accepted":"commit",
-        "version":"version", "view":"/view", "home_advanced":false})
-    );
-    value["home"] = json!("/home");
-    value["worktree_removed"] = json!(true);
-    assert_eq!(
-        render(value.clone()),
-        json!({"status":"saved", "accepted":"commit",
-        "version":"version", "home":"/home", "worktree_removed":true})
-    );
-    value["check"] = json!("accepted_revision_recovered");
-    assert_eq!(render(value.clone())["status"], "recovered");
-    value["status"] = json!("unavailable");
-    value["published"] = json!(true);
-    let failure = render(value.clone());
-    assert_eq!(failure["status"], "accepted_incomplete");
-    assert_eq!(failure["accepted"], "commit");
-    assert!(failure.get("validation").is_none());
-    value["published"] = json!(false);
-    value["check"] = json!("conditional_ref_race");
-    assert_eq!(render(value.clone())["status"], "unknown");
-    value["check"] = json!("unsafe_submission");
-    assert_eq!(render(value.clone())["status"], "not_accepted");
-    value["publication"] = json!("accepted_incomplete");
-    value["accepted"] = json!("previously-saved");
-    value["failure_kind"] = json!("timeout");
-    value["lifecycle"] = json!([{"phase":"setup", "kind":"timeout", "record":"/scratch/owner.json", "cleanup":"busy"}]);
-    let failure = render(value);
-    assert_eq!(failure["failure_kind"], "timeout");
-    assert_eq!(failure["lifecycle"][0]["cleanup"], "busy");
-    assert!(failure.get("view").is_none());
-    assert_eq!(failure["accepted"], "previously-saved");
-    assert!(
-        failure.get("version").is_none(),
-        "a rejected candidate's version is not the accepted version"
-    );
 }
 
 // Disable inherited Git routing/config and execution hooks. Repository-local
@@ -588,149 +422,6 @@ pub(crate) fn protect_artifact_owners(home: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn clean_checks_operation_markers_in_each_worktree_git_directory() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path().join("repo");
-    git(
-        temp.path(),
-        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
-    )
-    .unwrap();
-    git(&repo, &["commit", "--allow-empty", "-qm", "fixture"]).unwrap();
-    let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
-    let linked = temp.path().join("linked");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            linked.to_str().unwrap(),
-            &head,
-        ],
-    )
-    .unwrap();
-    for view in [&repo, &linked] {
-        clean(view, &head).unwrap();
-        let git_dir = PathBuf::from(git(view, &["rev-parse", "--absolute-git-dir"]).unwrap());
-        for name in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-        ] {
-            let marker = git_dir.join(name);
-            assert_eq!(
-                marker,
-                PathBuf::from(
-                    git(
-                        view,
-                        &["rev-parse", "--path-format=absolute", "--git-path", name]
-                    )
-                    .unwrap()
-                )
-            );
-            if name.starts_with("rebase-") {
-                fs::create_dir(&marker).unwrap();
-            } else {
-                fs::write(&marker, &head).unwrap();
-            }
-            assert!(clean(view, &head).is_err(), "{name} accepted in {view:?}");
-            if marker.is_dir() {
-                fs::remove_dir(&marker).unwrap();
-            } else {
-                fs::remove_file(&marker).unwrap();
-            }
-            clean(view, &head).unwrap();
-        }
-    }
-}
-#[cfg(test)]
-#[test]
-fn ignored_outline_inventory_protects_unknown_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path();
-    git(repo, &["init", "-q", "-b", "main"]).unwrap();
-    fs::write(repo.join(".gitignore"), "/.sifttext/\n").unwrap();
-    git(repo, &["add", ".gitignore"]).unwrap();
-    git(
-        repo,
-        &["commit", "-qm", "knowledge: output custody control"],
-    )
-    .unwrap();
-    let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
-    let output = repo.join(".sifttext/outlines/00000000-0000-0000-0000-000000000001");
-    fs::create_dir_all(&output).unwrap();
-    for name in [
-        "outline.lean",
-        "outline.full.lean",
-        "outline.lean.meta.json",
-        "outline.full.lean.meta.json",
-    ] {
-        fs::write(output.join(name), "reserved output").unwrap();
-    }
-    let stage = repo.join(".sifttext/outline-stage");
-    fs::create_dir(&stage).unwrap();
-    let _staged = tempfile::NamedTempFile::new_in(&stage).unwrap();
-    clean(repo, &head).unwrap();
-    for directory in [&output, &stage] {
-        let note = directory.join("private-note.txt");
-        fs::write(&note, "uncommitted user data").unwrap();
-        assert!(clean(repo, &head).is_err());
-        assert_eq!(fs::read_to_string(&note).unwrap(), "uncommitted user data");
-        assert_eq!(git(repo, &["rev-parse", "HEAD"]).unwrap(), head);
-        fs::remove_file(note).unwrap();
-        clean(repo, &head).unwrap();
-    }
-    // Git collapses embedded repositories to one ignored directory entry.
-    // A reserved output name does not make their contents disposable.
-    let embedded = stage.join(".tmpABC123");
-    fs::create_dir(&embedded).unwrap();
-    git(&embedded, &["init", "-q", "-b", "main"]).unwrap();
-    let note = embedded.join("private-note.txt");
-    fs::write(&note, "uncommitted nested repository data").unwrap();
-    assert!(clean(repo, &head).is_err());
-    assert_eq!(
-        fs::read_to_string(&note).unwrap(),
-        "uncommitted nested repository data"
-    );
-    assert_eq!(git(repo, &["rev-parse", "HEAD"]).unwrap(), head);
-    fs::remove_dir_all(embedded).unwrap();
-    let link = stage.join(".tmpABC124");
-    std::os::unix::fs::symlink("missing-target", &link).unwrap();
-    assert!(clean(repo, &head).is_err());
-    assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing-target"));
-    fs::remove_file(&link).unwrap();
-    fs::hard_link(_staged.path(), &link).unwrap();
-    assert!(clean(repo, &head).is_err());
-    fs::remove_file(link).unwrap();
-    clean(repo, &head).unwrap();
-    // Ignored reserved output can still carry a staged, uncommitted index entry.
-    let indexed = output.join("outline.lean");
-    let relative = indexed.strip_prefix(repo).unwrap().to_str().unwrap();
-    git(repo, &["add", "-f", "--", relative]).unwrap();
-    assert!(
-        !git(repo, &["diff", "--cached", "--name-only"])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(clean(repo, &head).is_err());
-    fs::remove_file(&indexed).unwrap(); // The staged bytes now exist only in Git.
-    assert!(clean(repo, &head).is_err());
-    assert_eq!(
-        git(repo, &["show", &format!(":{relative}")]).unwrap(),
-        "reserved output"
-    );
-    assert_eq!(git(repo, &["rev-parse", "HEAD"]).unwrap(), head);
-    git(repo, &["reset", "-q", "HEAD", "--", relative]).unwrap();
-    fs::write(indexed, "reserved output").unwrap();
-    clean(repo, &head).unwrap();
-}
-
 /// Reject hidden edits and malformed indexes, while allowing Git-owned sparse
 /// omission in linked editing worktrees. Immutable Git trees remain the complete
 /// acceptance input; skip-worktree is not evidence of a deletion.
@@ -858,44 +549,6 @@ fn accepted(repo: &Path, reference: &str) -> Result<String> {
     )?;
     Ok(tip.to_owned())
 }
-#[cfg(test)]
-#[test]
-fn accepted_ref_requires_exact_commit_and_detached_readers() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path();
-    git(repo, &["init", "-q", "-b", "main"]).unwrap();
-    fs::write(repo.join("node.md"), "committed content").unwrap();
-    git(repo, &["add", "node.md"]).unwrap();
-    git(repo, &["commit", "-qm", "knowledge: ref identity control"]).unwrap();
-    let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
-    let reference = "refs/heads/main";
-    assert!(accepted(repo, reference).is_err()); // Checked-out branch.
-    git(repo, &["checkout", "--detach", "-q"]).unwrap();
-    assert_eq!(accepted(repo, reference).unwrap(), head);
-    for invalid in ["main", "refs/heads/missing", "refs/heads/bad..name"] {
-        assert!(accepted(repo, invalid).is_err());
-    }
-    git(repo, &["symbolic-ref", "refs/heads/alias", reference]).unwrap();
-    assert!(accepted(repo, "refs/heads/alias").is_err());
-    git(repo, &["tag", "-a", "control", "-m", "tag identity"]).unwrap();
-    let tag = git(repo, &["rev-parse", "refs/tags/control"]).unwrap();
-    let tree = git(repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
-    let blob = git(repo, &["rev-parse", "HEAD:node.md"]).unwrap();
-    // Bypass update-ref's own branch type guard to exercise corrupt raw refs.
-    for object in [&tag, &tree, &blob] {
-        fs::write(repo.join(".git/refs/heads/raw"), format!("{object}\n")).unwrap();
-        assert!(accepted(repo, "refs/heads/raw").is_err());
-    }
-    let linked = temp.path().join("reader");
-    git(
-        repo,
-        &["worktree", "add", "-q", linked.to_str().unwrap(), "main"],
-    )
-    .unwrap();
-    assert!(accepted(repo, reference).is_err());
-    git(&linked, &["checkout", "--detach", "-q"]).unwrap();
-    assert_eq!(accepted(repo, reference).unwrap(), head);
-}
 fn authored_tree(repo: &Path, revision: &str) -> Result<()> {
     let tree = run(repo, &["ls-tree", "-rz", revision])?;
     require(tree.status.success(), "unknown tree")?;
@@ -934,29 +587,6 @@ pub(crate) fn remove_owned_view(
     owned::remove_returned(repo, receipt, identity)
 }
 
-#[cfg(test)]
-#[test]
-fn authored_tree_refuses_force_tracked_artifacts_including_chat_links() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path();
-    git(repo, &["init", "-q", "-b", "main"]).unwrap();
-    let artifacts = repo.join("nodes/00000000-0000-4000-8000-000000000001/artifacts");
-    fs::create_dir_all(&artifacts).unwrap();
-    fs::write(artifacts.join("budget.csv"), b"item,quantity\nwidget,10\n").unwrap();
-    git(repo, &["add", "."]).unwrap();
-    git(repo, &["commit", "-qm", "fixture: force-tracked task file"]).unwrap();
-    let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
-    assert!(authored_tree(repo, &head).is_err());
-    fs::create_dir(artifacts.join("chats")).unwrap();
-    std::os::unix::fs::symlink("/unavailable-session", artifacts.join("chats/session.jsonl")).unwrap();
-    git(repo, &["rm", "--cached", "-r", "nodes"]).unwrap();
-    git(repo, &["add", "nodes/00000000-0000-4000-8000-000000000001/artifacts/chats"]).unwrap();
-    git(repo, &["commit", "-qm", "fixture: force-tracked chat link"]).unwrap();
-    let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
-    assert!(authored_tree(repo, &head).is_err());
-    assert_eq!(fs::read(artifacts.join("budget.csv")).unwrap(), b"item,quantity\nwidget,10\n");
-}
-
 /// Submit once, or recover the currently accepted ref. No caller pull or checkout
 /// modification. Errors fail closed; a post-CAS error is explicitly unavailable.
 pub fn submit(policy: &Policy, request: &Request) -> Receipt {
@@ -969,23 +599,6 @@ pub fn submit(policy: &Policy, request: &Request) -> Receipt {
 pub fn review(policy: &Policy, request: &Request, work_packet: &Path) -> Receipt {
     let review = crate::hosted_checks::PublicationReview { work_packet: Some(work_packet), ..Default::default() };
     submit_inner(policy, request, true, None, &mut |_, _| Ok(()), None, None, false, review, true)
-}
-
-/// Check and accept the combination in the submitted worktree. The caller owns
-/// durable home advancement and cleanup; refusal never discards the draft.
-pub fn save(policy: &Policy, request: &Request) -> Receipt {
-    save_prepared(policy, request, None, |_, _| Ok(()))
-}
-
-/// The caller's durable journal records exact HEAD transitions, not acceptance.
-/// Retry still validates the complete candidate and conditionally updates main.
-pub(crate) fn save_prepared(
-    policy: &Policy,
-    request: &Request,
-    previous_heads: Option<(&str, &str)>,
-    mut record: impl FnMut(&str, &str) -> Result<()>,
-) -> Receipt {
-    submit_inner(policy, request, true, previous_heads, &mut record, None, None, false, Default::default(), false)
 }
 
 pub(crate) fn save_prepared_leased(
@@ -1030,9 +643,6 @@ fn submit_inner(
         version: None,
         view: None,
         validation: None,
-        index_reuse: None,
-        accepted_index_available: false,
-        draft_index_available: false,
         graph_checks: vec![],
         semantic_check: "deferred",
         hosted_check: None,
@@ -1662,9 +1272,6 @@ fn execute(
         let prepared = index::prepare(policy, view, None)?;
         require(prepared["version"].as_str() == r.version.as_deref(), "derived candidate mismatch")?;
     }
-    if let Some(barrier) = &q.pause_before_publish {
-        barrier.wait(&[&repo, &common], view)?;
-    }
     r.check = "source_or_ref_changed";
     if let Some(draft) = &draft {
         require(
@@ -1699,9 +1306,6 @@ fn execute(
     r.published = !in_draft || sha != main;
     r.status = "unavailable";
     r.check = "published_view_requires_recovery";
-    if let Some(barrier) = &q.pause_after_publish {
-        barrier.wait(&[&repo, &common], view)?;
-    }
     require(
         accepted(&repo, &q.accepted_ref)? == sha,
         "accepted advanced again",

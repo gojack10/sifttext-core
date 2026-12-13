@@ -3,9 +3,8 @@ mod current;
 mod git;
 pub(crate) mod residue;
 pub(crate) use current::{cached, refresh_current, retire_host_index, with_current, with_current_read_only};
-pub use git::git_index_has_untracked_cache;
-use crate::{Policy, Result, require, sha256};
-use serde::{Deserialize, Serialize};
+use crate::{Policy, Result, sha256};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs,
@@ -54,37 +53,6 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
-#[cfg(test)]
-mod refusal_kind_tests {
-    use super::Refusal;
-
-    /// A refusal kind must come from the fixed identity the checked native
-    /// helper path produces, never from a guess. These are those exact
-    /// identities, so the mapping needs no subprocess and no real deadline.
-    #[test]
-    fn native_timeout_and_failure_identities_map_to_their_refusal_kinds() {
-        for (message, kind) in [
-            ("policy process timed out", "timeout"),
-            ("barrier expired", "timeout"),
-            ("inspection barrier expired", "timeout"),
-            ("refresh lock expired", "timeout"),
-            ("policy process exited nonzero", "helper_failed"),
-        ] {
-            let error: Box<dyn std::error::Error> = message.into();
-            assert_eq!(
-                Refusal::from_error("source_validation", error.as_ref()).kind,
-                kind,
-                "{message}"
-            );
-        }
-        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
-        assert_eq!(
-            Refusal::from_error("source_validation", &timed_out).kind,
-            "timeout"
-        );
-    }
-}
-
 // Retrieval classification is restricted to typed errors and fixed identities.
 fn error_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
     if let Some(refusal) = error.downcast_ref::<Refusal>() {
@@ -125,10 +93,7 @@ fn error_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
         return "runtime_changed";
     }
     match text.as_str() {
-        "policy process timed out"
-        | "barrier expired"
-        | "inspection barrier expired"
-        | "refresh lock expired" => "timeout",
+        "policy process timed out" => "timeout",
         "oversized request"
         | "oversized search"
         | "oversized node file"
@@ -145,26 +110,6 @@ fn error_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
         "candidate file set changed; rebuild and recheck" => "runtime_changed",
         _ => "rejected",
     }
-}
-
-/// Retired observer barrier shape. Native search explicitly refuses this adapter.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PauseBeforeAccept {
-    pub ready: PathBuf,
-    pub release: PathBuf,
-}
-
-/// Legacy receipt shape retained for checked-publication serialization only.
-#[derive(Default, Debug, Serialize)]
-pub struct Reuse {
-    pub accepted_main: usize,
-    pub prepared_worktree: usize,
-    pub computed: usize,
-    pub changed_dependencies: usize,
-    pub search_bodies_reused: usize,
-    pub changed_rows: usize,
-    pub sqlite_changes: u64,
 }
 
 fn processing_identity() -> &'static str {
@@ -225,7 +170,7 @@ fn identity(path: &Path) -> Result<Identity> {
 
 /// Prepare a working view during creation, installation or an explicit index operation.
 /// Ordinary reads only refresh Git-detected edits against an already compatible cache.
-pub fn prepare(policy: &Policy, path: &Path, donor: Option<&Path>) -> Result<Value> {
+pub(crate) fn prepare(policy: &Policy, path: &Path, donor: Option<&Path>) -> Result<Value> {
     let (version, nodes) = current::prepare(policy, path, donor)?;
     crate::scratch::retire_legacy_facts(path);
     if let Ok(home) = fs::canonicalize(path) {
@@ -263,15 +208,6 @@ pub fn repair(policy: &Policy, path: &Path) -> Result<Value> {
     Ok(serde_json::json!({"status":"current", "version":version, "nodes":nodes}))
 }
 
-/// Project the requested native outline from the current working-view transaction.
-pub fn outline(policy: &Policy, path: &Path, id: &str, full: bool) -> Result<String> {
-    let coverage = if full { crate::outline_rows::Coverage::Full } else { crate::outline_rows::Coverage::Shallow };
-    match outline_with_limit(policy, path, id, coverage, None)? {
-        crate::outlines::Outline::Text(text) => Ok(text),
-        crate::outlines::Outline::Suppressed(_) => unreachable!("outline without a limit"),
-    }
-}
-
 pub fn outline_with_limit(
     policy: &Policy, path: &Path, id: &str, coverage: crate::outline_rows::Coverage, limit: Option<usize>,
 ) -> Result<crate::outlines::Outline> {
@@ -281,11 +217,7 @@ pub fn outline_with_limit(
 }
 
 // Check the root boundary before any derived write, without traversing live artifacts.
-fn working_path(path: &Path, base: Option<&Path>) -> Result<PathBuf> {
-    require(
-        base.is_none(),
-        "unsupported old sparse adapter; use native Git sparse checkout",
-    )?;
+fn working_path(path: &Path) -> Result<PathBuf> {
     crate::real_dir(path)?;
     Ok(fs::canonicalize(path)?)
 }

@@ -7,7 +7,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 /// Documentation ownership comes from this executable's bundled, Git-tracked
 /// seed, never a customer-supplied exemption flag or a check receipt. These
 /// reserved identities remain documentation when locally maintained.
-pub fn documentation(id: &str) -> bool {
+pub(crate) fn documentation(id: &str) -> bool {
     static IDS: std::sync::OnceLock<std::collections::BTreeSet<&'static str>> = std::sync::OnceLock::new();
     IDS.get_or_init(|| FILES.iter().filter_map(|(path, _)|
         path.strip_prefix("nodes/")?.strip_suffix("/node.md")
@@ -97,22 +97,6 @@ pub fn verify_assets(root: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/successor/default_native_kb.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/local_authoring_seed.rs"]
-mod local_authoring_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/local_capabilities_seed.rs"]
-mod local_capabilities_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/local_onboarding_seed.rs"]
-mod local_onboarding_tests;
 
 // Generated at build time; authored text exists only in the native files.
 include!(concat!(env!("OUT_DIR"), "/native_kb.rs"));

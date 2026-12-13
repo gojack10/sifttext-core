@@ -14,11 +14,10 @@
 // forest directly; the row observer retains the one-request entry point.
 
 use serde::{Deserialize, Serialize};
-use sifttext_file_graph::{status::Status, uuid};
+use crate::{status::Status, uuid};
 use std::collections::{HashMap, HashSet};
 
-pub const PATH_TEMPLATE: &str = "nodes/{id}/node.md";
-pub const TOKEN_ENCODING: &str = "o200k_base";
+pub(crate) const PATH_TEMPLATE: &str = "nodes/{id}/node.md";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +30,7 @@ pub enum Coverage {
 /// One complete logical node record. Only the fields a row can carry are typed; every other
 /// authored field is ignored, so a real hydrated record needs no stripping before projection.
 #[derive(Deserialize, Serialize)]
-pub struct Node {
+pub(crate) struct Node {
     pub id: String,
     pub name: String,
     pub status: Status,
@@ -47,8 +46,6 @@ pub struct Node {
     pub deferred_reason: Option<String>,
     #[serde(default)]
     pub discard_reason: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
 }
 
 /// `kind` is display metadata the source grammar does not type. A value of any
@@ -60,27 +57,8 @@ fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Stri
     })
 }
 
-#[allow(dead_code)] // artifact observers use Forest directly; row observer uses Request/project
-#[derive(Deserialize)]
-pub struct Request {
-    pub owner: String,
-    pub coverage: Coverage,
-    pub source_version: String,
-    pub nodes: Vec<Node>,
-}
-
 #[derive(Serialize)]
-pub struct Response<'a> {
-    pub coverage: Coverage,
-    pub source_version: &'a str,
-    pub source_version_scope: &'static str,
-    pub path_template: &'a str,
-    pub token_encoding: &'a str,
-    pub rows: Vec<Row<'a>>,
-}
-
-#[derive(Serialize)]
-pub struct Row<'a> {
+pub(crate) struct Row<'a> {
     pub depth: usize,
     pub id: &'a str,
     /// Always keyed, so rows keep one column order; a node without a kind shows null.
@@ -100,22 +78,13 @@ pub struct Row<'a> {
     pub discard_reason: Option<&'a str>,
 }
 
-#[allow(dead_code)] // artifact observers use Forest directly; row observer uses this entry point
-pub fn project(request: &Request) -> Result<Response<'_>, String> {
-    if request.source_version.trim().is_empty() {
-        return Err("a request needs a nonblank supplied source_version".to_owned());
-    }
-    Forest::new(&request.nodes)?.project(&request.owner, request.coverage, &request.source_version)
-}
-
 /// Identity, ownership and authored-text guards over the complete input forest, including nodes
 /// this owner never displays. Nothing here is repaired: an invalid store is rejected.
-fn index<'a>(nodes: &'a [Node], publication: bool) -> Result<Forest<'a>, String> {
+fn index<'a>(nodes: &'a [Node]) -> Result<Forest<'a>, String> {
     let mut forest = Forest {
         nodes: HashMap::new(),
         parents: HashMap::new(),
         preorder: Vec::with_capacity(nodes.len()),
-        positions: HashMap::with_capacity(nodes.len()),
         descendants: HashMap::with_capacity(nodes.len()),
     };
     for node in nodes {
@@ -127,9 +96,6 @@ fn index<'a>(nodes: &'a [Node], publication: bool) -> Result<Forest<'a>, String>
         }
     }
     for node in nodes {
-        if publication {
-            validate(node)?;
-        }
         let mut listed = HashSet::new();
         for child in &node.children {
             if !listed.insert(child.as_str()) {
@@ -163,22 +129,10 @@ impl<'a> Forest<'a> {
         })
     }
 
-    /// Validate the complete forest once. Root walks are iterative and every subtree occupies
-    /// one contiguous preorder range. A node not reached from a root belongs to a cycle because
-    /// all references resolve and each child has at most one parent.
-    pub(crate) fn new(nodes: &'a [Node]) -> Result<Self, String> {
-        Self::build(nodes, true)
-    }
-
     /// Draft retrieval projects authored fields without imposing submit-only status/body rules.
     /// Structural failures remain explicit: callers must publish a refusal view, not stale rows.
-    #[allow(dead_code)] // native indexed retrieval; standalone validated observers do not use this
     pub(crate) fn draft(nodes: &'a [Node]) -> Result<Self, String> {
-        Self::build(nodes, false)
-    }
-
-    fn build(nodes: &'a [Node], publication: bool) -> Result<Self, String> {
-        let mut forest = index(nodes, publication)?;
+        let mut forest = index(nodes)?;
         let mut pending = Vec::new();
         for node in nodes {
             if forest.parents.contains_key(node.id.as_str()) {
@@ -186,9 +140,6 @@ impl<'a> Forest<'a> {
             }
             pending.push((node, 0));
             while let Some((node, depth)) = pending.pop() {
-                forest
-                    .positions
-                    .insert(node.id.as_str(), forest.preorder.len());
                 forest.preorder.push((node, depth));
                 pending.extend(
                     node.children
@@ -211,95 +162,6 @@ impl<'a> Forest<'a> {
         }
         Ok(forest)
     }
-
-    /// A subtree-relative fingerprint over exactly the displayed rows, authored order and
-    /// processing identity. Moving a subtree does not change its own relative-depth view.
-    #[allow(dead_code)] // native publication uses fingerprints; pure supplied-version observers do not
-    pub(crate) fn full_identities(
-        &self,
-        processing: &str,
-    ) -> Result<HashMap<&'a str, String>, String> {
-        let mut identities = HashMap::with_capacity(self.nodes.len());
-        for (node, _) in self.preorder.iter().rev() {
-            let children: Vec<_> = node
-                .children
-                .iter()
-                .map(|id| &identities[id.as_str()])
-                .collect();
-            let input =
-                serde_json::to_vec(&(processing, row(node, 0, &self.descendants), children))
-                    .map_err(|e| e.to_string())?;
-            identities.insert(node.id.as_str(), sifttext_file_graph::sha256(&input));
-        }
-        Ok(identities)
-    }
-
-    pub(crate) fn project(
-        &self,
-        owner: &str,
-        coverage: Coverage,
-        source_version: &'a str,
-    ) -> Result<Response<'a>, String> {
-        let node = self
-            .nodes
-            .get(owner)
-            .ok_or_else(|| format!("owner {owner} is not a supplied node"))?;
-        let start = self.positions[owner];
-        let base_depth = self.preorder[start].1;
-        let rows = match coverage {
-            Coverage::Full => self.preorder[start..=start + self.descendants[owner]]
-                .iter()
-                .map(|(node, depth)| row(node, depth - base_depth, &self.descendants))
-                .collect(),
-            Coverage::Asc => {
-                let mut rows = Vec::new();
-                let mut current = owner;
-                loop {
-                    rows.push(row(self.nodes[current], rows.len(), &self.descendants));
-                    match self.parents.get(current) {
-                        Some(parent) => current = parent,
-                        None => break,
-                    }
-                }
-                rows
-            }
-            Coverage::Shallow => std::iter::once(row(node, 0, &self.descendants))
-                .chain(
-                    node.children
-                        .iter()
-                        .map(|id| row(self.nodes[id.as_str()], 1, &self.descendants)),
-                )
-                .collect(),
-        };
-        Ok(Response {
-            coverage,
-            source_version,
-            source_version_scope: "outline_view",
-            path_template: PATH_TEMPLATE,
-            token_encoding: TOKEN_ENCODING,
-            rows,
-        })
-    }
-}
-
-fn validate(node: &Node) -> Result<(), String> {
-    let id = &node.id;
-    if node.micro_summary.trim().is_empty() {
-        return Err(format!("node {id} has a blank authored summary"));
-    }
-    if let Some(key) = required_reason(node.status)
-        && !text_is_present(reason_field(node, key))
-    {
-        let status = node.status;
-        return Err(format!(
-            "node {id} in status {status:?} needs a nonblank {key}"
-        ));
-    }
-    // A resolved node must carry its own answer, even when this view never shows the body.
-    if node.status == Status::Resolved && !text_is_present(node.content.as_deref()) {
-        return Err(format!("node {id} is resolved with blank content"));
-    }
-    Ok(())
 }
 
 fn row<'a>(node: &'a Node, depth: usize, descendants: &HashMap<&'a str, usize>) -> Row<'a> {
@@ -323,7 +185,6 @@ pub(crate) struct Forest<'a> {
     nodes: HashMap<&'a str, &'a Node>,
     parents: HashMap<&'a str, &'a str>,
     preorder: Vec<(&'a Node, usize)>,
-    positions: HashMap<&'a str, usize>,
     descendants: HashMap<&'a str, usize>,
 }
 
@@ -355,10 +216,6 @@ fn active_reason<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
         return None;
     }
     reason_field(node, key)
-}
-
-fn text_is_present(text: Option<&str>) -> bool {
-    text.is_some_and(|value| !value.trim().is_empty())
 }
 
 /// An empty optional authored field is absent from a row; a nonempty one is preserved exactly.

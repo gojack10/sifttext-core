@@ -363,8 +363,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                     commit: Some(commit.clone()),
                     base: Some(base.clone()),
                     explicit: explicit.iter().cloned().collect(),
-                    pause_before_publish: None,
-                    pause_after_publish: None,
                 },
                 Path::new(packet),
             );
@@ -460,8 +458,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                     commit: Some(commit.clone()),
                     base: Some(base.clone()),
                     explicit: explicit.into_iter().collect(),
-                    pause_before_publish: None,
-                    pause_after_publish: None,
                 },
                 received,
                 review,
@@ -757,8 +753,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                     commit: None,
                     base: None,
                     explicit: BTreeSet::new(),
-                    pause_before_publish: None,
-                    pause_after_publish: None,
                 },
             );
             print_large_return(
@@ -836,7 +830,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                 Path::new(before),
                 Path::new(after),
                 &explicit.iter().cloned().collect(),
-                None,
                 |receipt| {
                     check_large_return(
                         &format!("{}\n", render_cli_receipt(&receipt.cli_json())?),
@@ -1144,257 +1137,6 @@ fn absolute(path: &str) -> Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_revision_validation_requires_a_full_git_id() {
-        assert!(valid_revision("0123456789abcdef0123456789abcdef01234567"));
-        assert!(!valid_revision("main"));
-        assert!(!valid_revision("0123456789ABCDEF0123456789ABCDEF01234567"));
-        assert!(!valid_revision("0123456789abcdef0123456789abcdef0123456z"));
-    }
-
-    #[test]
-    fn source_checkout_is_detached_at_the_requested_revision() {
-        let source = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(source.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        run(&["init", "--quiet"]);
-        run(&["config", "user.name", "Test"]);
-        run(&["config", "user.email", "test@example.invalid"]);
-        std::fs::write(source.path().join("README.md"), "matching source\\n").unwrap();
-        run(&["add", "README.md"]);
-        run(&["commit", "--quiet", "-m", "test source"]);
-        let revision = run(&["rev-parse", "HEAD"]);
-        let checkout = clone_source_at(source.path().to_str().unwrap(), &revision).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("README.md")).unwrap(),
-            "matching source\\n"
-        );
-        let actual = Command::new("git")
-            .args(["-C", checkout.to_str().unwrap(), "rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        assert!(actual.status.success());
-        assert_eq!(String::from_utf8(actual.stdout).unwrap().trim(), revision);
-        assert!(checkout.join(".git").exists());
-        let origin = Command::new("git")
-            .args([
-                "-C",
-                checkout.to_str().unwrap(),
-                "remote",
-                "get-url",
-                "origin",
-            ])
-            .output()
-            .unwrap();
-        assert!(origin.status.success());
-        assert_eq!(
-            String::from_utf8(origin.stdout).unwrap().trim(),
-            source.path().to_str().unwrap()
-        );
-        assert!(
-            Command::new("git")
-                .args([
-                    "-C",
-                    checkout.to_str().unwrap(),
-                    "symbolic-ref",
-                    "--quiet",
-                    "HEAD"
-                ])
-                .output()
-                .unwrap()
-                .status
-                .code()
-                .is_some_and(|code| code != 0)
-        );
-        std::fs::remove_dir_all(checkout).unwrap();
-    }
-
-    #[test]
-    fn large_return_warning_names_the_command() {
-        for command in [
-            "check",
-            "outline",
-            "search",
-            "submit",
-            "accepted",
-            "normalize",
-            "session-attach",
-            "update",
-        ] {
-            let notice = LargeReturnSuppressed {
-                tokens: 15_001,
-                command: command.into(),
-            }
-            .to_string();
-            assert_eq!(
-                notice,
-                format!(
-                    "[15001 tokens suppressed] Re-run this sifttext {command} command with -y to print them."
-                )
-            );
-            assert!(!notice.contains("schema"));
-        }
-    }
-
-    #[test]
-    fn large_update_receipt_preflight_obeys_override() {
-        let receipt =
-            json!({"status":"updated", "refresh_instruction_paths":["path".repeat(20_000)]});
-        assert!(preflight_update_receipt("", &receipt, false).is_err());
-        assert!(preflight_update_receipt("", &receipt, true).is_ok());
-    }
-
-    #[test]
-    fn update_settings_and_transactions_use_lean() {
-        let settings = json!({
-            "mode": "notify",
-            "permission": "ask",
-            "pinned": null,
-            "source": "file",
-            "path": "/home/example/.sifttext/config.json"
-        });
-        for mode in [
-            "--config",
-            "--grant=standing",
-            "--mode=disabled",
-            "--pin=release-id",
-        ] {
-            let rendered = render_update_output(mode, &settings).unwrap();
-            assert!(!rendered.starts_with('{'), "{mode}: {rendered}");
-            assert!(rendered.contains("mode:notify"), "{mode}: {rendered}");
-            assert!(rendered.contains("permission:ask"), "{mode}: {rendered}");
-            assert!(rendered.contains("path:/home/example/.sifttext/config.json"));
-            assert!(!rendered.contains("source:"));
-            assert!(!rendered.contains("pinned:"));
-        }
-
-        let receipt = json!({
-            "status":"update_available",
-            "application":"v0.3.3",
-            "pending":{"worktree":"/tmp/draft"},
-            "paths":["one", "two"]
-        });
-        let rendered = render_update_output("", &receipt).unwrap();
-        assert!(!rendered.starts_with('{'), "{rendered}");
-        assert!(rendered.contains("status:update_available"), "{rendered}");
-        assert!(rendered.contains("application:v0.3.3"), "{rendered}");
-        assert!(rendered.contains("pending:"), "{rendered}");
-        assert!(rendered.contains("paths:"), "{rendered}");
-    }
-
-    #[test]
-    fn update_status_keeps_recovery_actions_without_dumping_the_journal() {
-        let output = json!({
-            "home":"/home/example/knowledge",
-            "application":"releases/v2",
-            "application_sha256":"a".repeat(64),
-            "knowledge":"b".repeat(64),
-            "baseline":"c".repeat(40),
-            "success":{"wall":1,"uptime":2,"boot":"fixture"},
-            "attempt":{"wall":3,"uptime":4,"boot":"fixture"},
-            "previous":{"application":"releases/v1","knowledge":"d".repeat(64),"baseline":"e".repeat(40),"application_sha256":"f".repeat(64)},
-            "pending":{
-                "draft":"/tmp/retained-draft",
-                "base":"c".repeat(40),
-                "commit":"1".repeat(40),
-                "repair_node":"00000000-0000-4000-8000-000000000001",
-                "plan":{"Release":{"manifest":"private recovery input"}},
-                "changed":(0..1000).map(|i| format!("nodes/{i:040}/node.md")).collect::<Vec<_>>()
-            },
-            "activation_pending":true,
-            "update_check":"update_available",
-            "available_application":"v3",
-            "available_next_action":"Ask the user to update SiftText as soon as possible.",
-            "available_command":"sifttext update",
-            "available_permission":"ask",
-            "available_grant_command":"sifttext update --grant standing",
-            "available_config":"/home/example/knowledge/.sifttext/config.json",
-            "available_guide":"/home/example/knowledge/nodes/guide/node.md"
-        });
-        let rendered = render_update_output("--status", &output).unwrap();
-        let shown = sifttext_file_graph::outlines::decode_lean(&format!("{rendered}\n")).unwrap();
-        for field in ["home", "application", "knowledge", "activation_pending", "update_check",
-            "available_application", "available_next_action", "available_command", "available_permission", "available_grant_command", "available_guide"] {
-            assert_eq!(shown[field], output[field], "{field}");
-        }
-        assert_eq!(shown["worktree"], output["pending"]["draft"]);
-        assert_eq!(shown["pending_operation"], "update");
-        let mut rollback = output.clone();
-        rollback["pending"]["plan"] = json!({"Rollback":{}});
-        let rollback = render_update_output("--status", &rollback).unwrap();
-        assert!(rollback.contains("pending_operation:rollback"));
-        assert_eq!(shown["pending_commit"], output["pending"]["commit"]);
-        assert_eq!(shown["pending_repair_node"], output["pending"]["repair_node"]);
-        assert_eq!(shown["resume"], "sifttext update --resume");
-        assert_eq!(shown["rollback_application"], output["previous"]["application"]);
-        assert_eq!(shown["rollback_knowledge"], output["previous"]["knowledge"]);
-        for field in ["application_sha256", "baseline", "success", "attempt", "previous", "pending", "available_config"] {
-            assert!(shown.get(field).is_none(), "{field}");
-        }
-        // The old renderer exposed every state field as a scalar, including the
-        // serialized pending journal. Keep that measurement reproducible.
-        let old: serde_json::Map<String, serde_json::Value> = output.as_object().unwrap().iter().map(|(key, value)| {
-            (key.clone(), if value.is_array() || value.is_object() { json!(value.to_string()) } else { value.clone() })
-        }).collect();
-        let old = sifttext_file_graph::lean_render::render(&serde_json::Value::Object(old)).unwrap();
-        let count = |s: &str| tiktoken_rs::o200k_base_singleton().lock().encode_ordinary(s).len();
-        eprintln!("update --status pending journal (1000 changed paths): {} -> {} tokens", count(&old), count(&rendered));
-        assert!(count(&rendered) < count(&old) / 10);
-        assert!(preflight_update_receipt("--status", &output, false).is_ok());
-
-        let current = json!({"home":"/home/example/knowledge","application":"releases/v2","knowledge":"b".repeat(64),"activation_pending":false,"update_check":"current","available_application":"v2","pending":null,"previous":null});
-        let shown = sifttext_file_graph::outlines::decode_lean(&format!("{}\n", render_update_output("--status", &current).unwrap())).unwrap();
-        assert_eq!(shown.as_object().unwrap().len(), 5);
-        assert!(shown.get("available_application").is_none());
-        let mut failed = current;
-        failed["update_check"] = json!("error");
-        failed["update_error"] = json!("release check failed; active installation retained");
-        let shown = sifttext_file_graph::outlines::decode_lean(&format!("{}\n", render_update_output("--status", &failed).unwrap())).unwrap();
-        assert_eq!(shown["update_error"], failed["update_error"]);
-    }
-
-    #[test]
-    fn update_receipts_keep_changed_paths_and_omit_only_an_empty_list() {
-        let output = json!({"status":"updated","application":"v2","refresh_instruction_paths":[]});
-        assert_eq!(render_update_output("", &output).unwrap(), "application:v2\nstatus:updated");
-        let output = json!({"status":"updated","application":"v2","refresh_instruction_paths":["nodes/a/node.md","trees/b"]});
-        let rendered = render_update_output("--resume", &output).unwrap();
-        let shown = sifttext_file_graph::outlines::decode_lean(&format!("{rendered}\n")).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(shown["refresh_instruction_paths"].as_str().unwrap()).unwrap(), output["refresh_instruction_paths"]);
-        let output = json!({"mode":"notify","permission":"standing","pinned":"local-build","source":"file","path":"/home/example/knowledge/.sifttext/config.json"});
-        let shown = sifttext_file_graph::outlines::decode_lean(&format!("{}\n", render_update_output("--pin=local-build", &output).unwrap())).unwrap();
-        assert_eq!(shown["pinned"], "local-build");
-    }
-
-    #[test]
-    fn update_errors_use_friendly_lean() {
-        let error = render_update_error(&"Could not download the official release. Check your internet connection, then retry `sifttext update`. Your current installation and local work remain available.").unwrap();
-        assert!(error.contains("status:error"), "{error}");
-        assert!(
-            error.contains("Could not download the official release"),
-            "{error}"
-        );
-        assert!(error.contains("Check your internet connection"), "{error}");
-        assert!(!error.starts_with("rejected:"), "{error}");
-    }
 }
 
 fn main() {

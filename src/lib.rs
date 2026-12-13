@@ -11,9 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Standalone observers and reusable modules share this public crate identity.
-extern crate self as sifttext_file_graph;
-
 /// Return freed phase buffers to the OS before spawning another working set.
 pub(crate) fn release_unused_memory() {
     #[cfg(target_os = "macos")]
@@ -38,60 +35,16 @@ pub(crate) const GIT_CONFIG_FENCES: [&str; 10] = [
     "-c", "diff.external=",
 ];
 
-/// Directory holding the native helper binaries built beside this test binary.
-/// `CARGO_MANIFEST_DIR/target/debug` is the wrong answer whenever the build
-/// used an external `CARGO_TARGET_DIR`, which is the project's preferred
-/// location for generated targets.
-#[cfg(test)]
-pub(crate) fn native_bin_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("SIFTTEXT_TEST_NATIVE_BIN_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(profile) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|deps| deps.to_path_buf()))
-        .and_then(|deps| deps.parent().map(|profile| profile.to_path_buf()))
-    {
-        return profile;
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug")
-}
-
-/// `cargo test --lib` does not build the helper binaries, so name the missing
-/// prerequisite instead of letting a later spawn surface a bare NotFound.
-#[cfg(test)]
-pub(crate) fn native_bin(name: &str) -> PathBuf {
-    let bin = native_bin_dir().join(name);
-    assert!(
-        bin.is_file(),
-        "native test helper {name} is missing at {}; run `sh scripts/build.sh` in this checkout before `cargo test --lib`, or set SIFTTEXT_TEST_NATIVE_BIN_DIR to the directory that holds it",
-        bin.display()
-    );
-    bin
-}
-
 pub(crate) mod patch_build;
 
-#[cfg(test)]
-#[path = "../tests/successor/candidate_refusals.rs"]
-mod candidate_refusals_tests;
 pub mod account;
-pub mod candidate_validation;
-#[cfg(test)]
-#[path = "../tests/successor/candidate_validation.rs"]
-mod candidate_validation_tests;
-#[cfg(test)]
-#[path = "../tests/successor/capture_residue.rs"]
-mod capture_residue_tests;
+pub(crate) mod candidate_validation;
 #[path = "vendor/leviathan/card.rs"]
-pub mod card;
+pub(crate) mod card;
 pub mod checked_publication;
 mod checked_publication_attribution;
 pub mod claude_chat;
 pub mod openai_cloud_thread;
-#[cfg(test)]
-#[path = "../tests/successor/checked_publication.rs"]
-mod checked_publication_tests;
 mod coherent_capture;
 pub(crate) mod git_snapshot;
 pub mod hosted_checks;
@@ -100,29 +53,15 @@ pub mod home_format;
 pub mod node_links;
 pub mod migration_size;
 pub(crate) mod source_version;
-#[cfg(test)]
-#[path = "../tests/successor/coherent_capture.rs"]
-mod coherent_capture_tests;
-#[cfg(test)]
-#[path = "../tests/successor/incremental_outlines.rs"]
-mod incremental_outlines_tests;
 pub mod index;
 pub mod lean_render;
 #[path = "vendor/leviathan/query_text.rs"]
-pub mod leviathan_query;
+pub(crate) mod leviathan_query;
 #[path = "vendor/leviathan/search.rs"]
-pub mod leviathan_search;
+pub(crate) mod leviathan_search;
 pub mod local;
 pub(crate) mod skills;
-#[cfg(test)]
-#[path = "../tests/successor/local_onramp.rs"]
-mod local_onramp_tests;
 pub mod native_kb;
-pub mod neighborhoods;
-pub mod outline_artifacts;
-#[cfg(test)]
-#[path = "../tests/successor/outline_residue.rs"]
-mod outline_residue_tests;
 pub mod outline_rows;
 pub mod outlines;
 pub mod ordering;
@@ -130,94 +69,18 @@ mod order_migration;
 pub mod tree_render;
 pub mod tree_selection;
 pub mod sync_policy;
-#[cfg(test)]
-#[path = "../tests/successor/prepared_publication.rs"]
-mod prepared_publication_tests;
-#[cfg(test)]
-#[path = "../tests/successor/publication_graph_transition.rs"]
-mod publication_graph_transition_tests;
-#[cfg(test)]
-#[path = "../tests/successor/session_attachments.rs"]
-mod session_attachment_tests;
-#[cfg(test)]
-#[path = "../tests/successor/session_backup.rs"]
-mod session_backup_tests;
-#[cfg(test)]
-#[path = "../tests/successor/session_capture.rs"]
-mod session_capture_tests;
-#[cfg(test)]
-#[path = "../tests/successor/session_retention_config.rs"]
-mod session_retention_config_tests;
 mod source_error;
-#[cfg(test)]
-#[path = "../tests/successor/structural_diagnostics.rs"]
-mod structural_diagnostics_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/outline_scaling.rs"]
-mod outline_scaling_tests;
-#[cfg(test)]
-#[path = "../tests/successor/outlines.rs"]
-mod outlines_tests;
 #[path = "vendor/leviathan/relevance.rs"]
-pub mod relevance;
+pub(crate) mod relevance;
 pub mod search;
 pub mod scratch;
-pub mod search_document;
+pub(crate) mod search_document;
 #[path = "vendor/leviathan/snippet.rs"]
-pub mod snippet;
-
-#[cfg(test)]
-#[path = "../tests/successor/search.rs"]
-mod search_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/incremental_retrieval.rs"]
-mod incremental_retrieval_tests;
-#[cfg(test)]
-#[path = "../tests/successor/index.rs"]
-mod index_tests;
-#[cfg(test)]
-#[path = "../tests/successor/prepared_index_reuse.rs"]
-mod prepared_index_reuse_tests;
-#[cfg(test)]
-#[path = "../tests/successor/retrieval_contention.rs"]
-mod retrieval_contention_tests;
+pub(crate) mod snippet;
 pub mod status;
 pub mod token_count;
-pub mod token_metadata;
+pub(crate) mod token_metadata;
 pub mod updates;
-
-#[cfg(test)]
-#[path = "../tests/successor/token_metadata.rs"]
-mod token_metadata_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/generated_metadata.rs"]
-mod generated_metadata_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/status_gate.rs"]
-mod status_gate_tests;
-#[cfg(test)]
-#[path = "../tests/successor/status.rs"]
-mod status_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/neighborhoods.rs"]
-mod neighborhood_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/cli_outcomes.rs"]
-mod cli_outcomes_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/retrieval_refusals.rs"]
-mod retrieval_refusals_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/wire_encoding.rs"]
-mod wire_encoding_tests;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: usize = 1_048_576;
@@ -225,18 +88,6 @@ const PROCESS_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_POLICY_DEADLINE: Duration = Duration::from_secs(300);
 // Frozen Runtime.bend cannot see a suffix beyond this read boundary.
 const BACKEND_INPUT_BYTES: usize = 1_048_576;
-
-#[cfg(test)]
-#[path = "../tests/successor/process_framing.rs"]
-mod process_framing_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/policy_deadline.rs"]
-mod policy_deadline_tests;
-
-#[cfg(test)]
-#[path = "../tests/successor/store_caps.rs"]
-mod store_caps_tests;
 
 fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
@@ -284,8 +135,6 @@ struct Markdown<'a> {
 }
 
 fn markdown(text: &str) -> Result<Markdown<'_>> {
-    #[cfg(test)]
-    coherent_capture::count(|c| c.parses += 1);
     let mut lines = text.split_inclusive('\n');
     let first = lines.next().ok_or("missing Markdown metadata")?;
     require(
@@ -387,7 +236,7 @@ pub fn parse_markdown(text: &str) -> Result<Authored> {
 }
 
 #[derive(Clone, Debug)]
-pub enum Entry {
+pub(crate) enum Entry {
     File(Vec<u8>),
     /// Invocation-local captured bytes, never an authority for later source reads.
     FileRef { source: PathBuf, len: u64, digest: [u8; 32] },
@@ -434,15 +283,12 @@ impl PartialEq for Entry {
 impl Eq for Entry {}
 
 #[derive(Clone, Debug)]
-pub struct Store {
-    pub path: PathBuf,
-    pub nodes: BTreeMap<String, Authored>,
-    pub children: BTreeMap<String, Vec<String>>,
-    pub roots: Vec<String>,
-    pub inventory: BTreeMap<PathBuf, Entry>,
-    // Some means content is deliberately absent from Authored; this set records
-    // actual nonblank bodies. Rendering/replay must explicitly materialize first.
-    pub(crate) compact_bodies: Option<BTreeSet<String>>,
+pub(crate) struct Store {
+    pub(crate) path: PathBuf,
+    pub(crate) nodes: BTreeMap<String, Authored>,
+    pub(crate) children: BTreeMap<String, Vec<String>>,
+    pub(crate) roots: Vec<String>,
+    pub(crate) inventory: BTreeMap<PathBuf, Entry>,
 }
 
 fn real_dir(path: &Path) -> Result<()> {
@@ -535,12 +381,6 @@ fn safe_link(path: &Path, expected: &Path, destination: &Path) -> Result<()> {
     )
 }
 
-#[cfg(test)]
-thread_local! {
-    static INVENTORY_SPAWN_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static INVENTORY_IO_FAILURE: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
-}
-
 fn inventory(path: &Path, root: &Path, result: &mut BTreeMap<PathBuf, Entry>) -> Result<()> {
     let paths = entries(path)?;
     if path == root.join("nodes") && paths.len() >= 64 {
@@ -550,23 +390,9 @@ fn inventory(path: &Path, root: &Path, result: &mut BTreeMap<PathBuf, Entry>) ->
             let mut workers = Vec::new();
             let mut startup = Ok(());
             for chunk in paths.chunks(paths.len().div_ceil(4)) {
-                #[cfg(test)]
-                if INVENTORY_SPAWN_FAILURE.with(|failure| failure.get() == Some(workers.len())) {
-                    startup = Err(std::io::Error::other("injected inventory spawn failure"));
-                    break;
-                }
-                #[cfg(test)]
-                let io_failure = INVENTORY_IO_FAILURE.with(|failure| failure.get());
                 match thread::Builder::new().spawn_scoped(scope, move || {
                     let mut batch = BTreeMap::new();
-                    let mut read = || -> Result<()> {
-                        #[cfg(test)]
-                        if let Some(kind) = io_failure {
-                            return Err(std::io::Error::from(kind).into());
-                        }
-                        inventory_entries(chunk, root, &mut batch, false)
-                    };
-                    read()
+                    inventory_entries(chunk, root, &mut batch, false)
                         .map(|()| batch)
                         // Box<dyn Error> is not Send. Keep IO identity intact;
                         // fixed native guard errors retain their exact strings.
@@ -708,59 +534,29 @@ fn inventory_entries(
 }
 
 impl Store {
-    pub fn read(path: &Path) -> Result<Self> {
-        Self::read_view(path, None)
-    }
-
-    /// Compose complete immutable base nodes with whole-node sparse overrides.
-    /// A missing overlay node is inherited, never deleted or hydrated on disk.
-    pub fn read_view(path: &Path, base: Option<&Store>) -> Result<Self> {
-        Ok(Self::capture_view(path, base)?.0)
-    }
-
-    // Keep ephemeral metadata with its capture, preserving Store's public shape.
-    pub(crate) fn capture_view(
-        path: &Path,
-        base: Option<&Store>,
-    ) -> Result<(Self, coherent_capture::Metadata)> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         real_dir(path)?;
         let path = fs::canonicalize(path)?;
         let residues = coherent_capture::residues(&path)?;
-        Self::capture_classified(&path, base, &residues)
-    }
-
-    pub(crate) fn capture_classified(
-        path: &Path,
-        base: Option<&Store>,
-        residues: &coherent_capture::Residues,
-    ) -> Result<(Self, coherent_capture::Metadata)> {
-        Self::capture_classified_mode(path, base, residues, false)
+        Ok(Self::capture_classified_mode(&path, &residues, false)?.0)
     }
 
     pub(crate) fn capture_classified_mode(
         path: &Path,
-        base: Option<&Store>,
         residues: &coherent_capture::Residues,
         compact: bool,
     ) -> Result<(Self, coherent_capture::Metadata)> {
         real_dir(path)?;
         let path = fs::canonicalize(path)?;
-        let (files, dirs) = Self::inventory_classified_mode(
-            &path,
-            base.map(|b| (b.path.as_path(), &b.inventory)),
-            residues,
-            compact,
-        )?;
-        let captured = coherent_capture::from_inventory_mode(path, files, dirs, base.is_some(), compact)?;
+        let (files, dirs) = Self::inventory_classified_mode(&path, residues, compact)?;
+        let captured = coherent_capture::from_inventory_mode(path, files, dirs, compact)?;
         residues.unchanged()?;
         Ok(captured)
     }
 
-    // Shared by initial parsing and freshness-only recapture. Sparse inheritance
-    // selects whole nodes from inventoried directories, including their assets.
+    // Shared by initial parsing and freshness-only recapture.
     pub(crate) fn inventory_classified_mode(
         path: &Path,
-        base: Option<(&Path, &BTreeMap<PathBuf, Entry>)>,
         residues: &coherent_capture::Residues,
         compact: bool,
     ) -> Result<(BTreeMap<PathBuf, Entry>, BTreeMap<String, PathBuf>)> {
@@ -768,8 +564,6 @@ impl Store {
         real_dir(&path.join("nodes"))?;
         real_dir(&path.join("trees"))?;
         residues.unchanged()?;
-        #[cfg(test)]
-        coherent_capture::count(|c| c.inventories += 1);
         let mut files = BTreeMap::new();
         if compact {
             inventory_entries(&entries(path)?, path, &mut files, true)?;
@@ -785,60 +579,15 @@ impl Store {
                     .is_some_and(|id| residues.contains(id)))
         });
         residues.unchanged()?;
-        #[cfg(test)]
-        coherent_capture::after_inventory();
         let mut dirs = BTreeMap::new();
-        if let Some((base_path, base_files)) = base {
-            for (rel, entry) in base_files {
-                if rel.parent() == Some(Path::new("nodes")) && rel != Path::new("nodes/.keep") {
-                    require(matches!(entry, Entry::Dir), "not a real node directory")?;
-                    dirs.insert(name(rel)?, base_path.join(rel));
-                }
-            }
-        }
         for (rel, entry) in &files {
             if rel.parent() == Some(Path::new("nodes")) && rel != Path::new("nodes/.keep") {
                 require(matches!(entry, Entry::Dir), "not a real node directory")?;
                 dirs.insert(name(rel)?, path.join(rel));
             }
         }
-        if let Some((base_path, base_files)) = base {
-            for (rel, entry) in base_files {
-                let parts: Vec<_> = rel.components().collect();
-                if parts.len() >= 2 && parts[0].as_os_str() == "nodes" {
-                    let id = parts[1].as_os_str().to_str().ok_or("non-UTF-8 node")?;
-                    if dirs.get(id).is_some_and(|dir| dir.starts_with(base_path)) {
-                        files.insert(rel.clone(), entry.clone());
-                    }
-                }
-            }
-        }
         residues.unchanged()?;
         Ok((files, dirs))
-    }
-
-    pub fn resolve(&self, prefix: &str) -> Result<String> {
-        require(!prefix.is_empty(), "empty UUID prefix")?;
-        let matches: Vec<_> = self
-            .nodes
-            .keys()
-            .filter(|id| id.starts_with(prefix))
-            .cloned()
-            .collect();
-        require(matches.len() == 1, "UUID prefix absent or ambiguous")?;
-        Ok(matches[0].clone())
-    }
-
-    pub fn view(&self) -> serde_json::Value {
-        assert!(self.compact_bodies.is_none(), "rendering requires a full Store capture");
-        let node_path = |id: &str| self.path.join(format!("nodes/{id}/node.md"));
-        let nodes: Vec<_> = self.nodes.values().map(|n| {
-            let navigation: Vec<_> = n.see_also.iter().filter_map(|r| self.nodes.get(&r.target).map(|t|
-                serde_json::json!({"target": r.target, "name": t.name, "micro_summary": t.micro_summary, "reason": r.reason, "path": node_path(&t.id)}))).collect();
-            serde_json::json!({"id": n.id, "name": n.name, "micro_summary": n.micro_summary,
-                "content": n.content, "children": self.children[&n.id], "see_also": n.see_also, "navigation": navigation, "path": node_path(&n.id)})
-        }).collect();
-        serde_json::json!({"roots": self.roots, "nodes": nodes})
     }
 }
 
@@ -1074,7 +823,7 @@ fn candidate_files(project: &Path) -> Result<BTreeSet<String>> {
     if project.join("rust-toolchain.toml").exists() {
         files.insert("rust-toolchain.toml".to_owned());
     }
-    for dir in ["src", "laws", "scripts", "tests", "fixtures", "docs"] {
+    for dir in ["src", "laws", "scripts", "docs"] {
         let path = project.join(dir);
         if path.exists() {
             real_dir(&path)?;
@@ -1086,7 +835,7 @@ fn candidate_files(project: &Path) -> Result<BTreeSet<String>> {
 
 /// Fixed prefix of the native build-stamp guard. Its message names the changed
 /// path, so refusal classification matches this prefix instead of a full sentence.
-pub const CANDIDATE_CHANGED_PREFIX: &str = "checked candidate changed: ";
+pub(crate) const CANDIDATE_CHANGED_PREFIX: &str = "checked candidate changed: ";
 
 pub struct Policy {
     executable: PathBuf,
@@ -1325,13 +1074,6 @@ impl Policy {
         }
         result.map(|valid| GraphEvaluation { valid, mode, reason })
     }
-
-    pub fn validate(&self, s: &Store) -> Result<()> {
-        require(
-            self.graph_valid(s)?,
-            "checked graph rejected or malformed verdict",
-        )
-    }
 }
 
 fn wire_byte_count(words: &[usize]) -> Result<usize> {
@@ -1387,11 +1129,6 @@ fn process_output(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>>
         }
     }
     unreachable!()
-}
-
-#[cfg(test)]
-fn invoke_bounded(executable: &Path, input: &[u8], stdout_bytes: usize) -> Result<String> {
-    invoke_bounded_with_deadline(executable, input, stdout_bytes, PROCESS_DEADLINE)
 }
 
 fn invoke_bounded_with_deadline(

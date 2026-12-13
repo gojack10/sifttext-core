@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
+pub(crate) enum Action {
     Include,
     Exclude,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Rule {
+pub(crate) struct Rule {
     pub node: String,
     pub action: Action,
     pub recurse: bool,
@@ -18,7 +18,7 @@ pub struct Rule {
 
 /// An explicit node rule wins, then its nearest recursive ancestor, then default.
 /// Ancestors must be supplied nearest first. This does not alter parentage.
-pub fn includes<'a>(
+pub(crate) fn includes<'a>(
     rules: &[Rule],
     default: Action,
     node: &str,

@@ -41,32 +41,3 @@ pub(crate) fn write_full_outline_row(
     text.push('\n');
     Ok(())
 }
-
-pub(crate) fn matches_full_outline(document: &Value, text: &str) -> Result<bool, String> {
-    let Some(root) = document.as_object() else {
-        return Ok(false);
-    };
-    if root.len() != 4
-        || root.get("coverage").and_then(Value::as_str) != Some("full")
-        || root.get("path_template").and_then(Value::as_str) != Some(PATH_TEMPLATE)
-    {
-        return Ok(false);
-    }
-    let (Some(version), Some(rows)) = (
-        root.get("version").and_then(Value::as_str),
-        root.get("rows").and_then(Value::as_array),
-    ) else {
-        return Ok(false);
-    };
-    if version.len() != 64 || !version.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(false);
-    }
-    let mut rendered = full_outline_header(version, rows.len() as i64);
-    for row in rows {
-        write_full_outline_row(
-            row.as_object().ok_or("invalid full outline row")?,
-            &mut rendered,
-        )?;
-    }
-    Ok(rendered == text)
-}

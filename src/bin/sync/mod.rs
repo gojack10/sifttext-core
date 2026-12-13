@@ -891,8 +891,6 @@ fn receive(
             commit: Some(commit),
             base: Some(base),
             explicit: BTreeSet::new(),
-            pause_before_publish: None,
-            pause_after_publish: None,
         },
     );
     match receipt {

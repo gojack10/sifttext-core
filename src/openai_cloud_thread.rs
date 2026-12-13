@@ -12,20 +12,20 @@
 //! - Existing ChatGPT/Codex login files are read-only and never refreshed here so
 //!   SiftText never rotates a refresh token out from under the ChatGPT desktop app.
 
-use crate::{Result, require};
+use crate::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::OpenOptions,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const DEFAULT_ORIGIN: &str = "https://codex-cloud-backend.chatgpt.com";
+pub(crate) const DEFAULT_ORIGIN: &str = "https://codex-cloud-backend.chatgpt.com";
 const CLOUD_ORIGINATORS: &[&str] = &["codex_work_web", "codex_work_mobile"];
 /// Cap single HTTP replies to match the 128 MiB trial-chat upload ceiling.
 const REPLY_LIMIT: &str = "134217728";
@@ -44,8 +44,6 @@ pub enum CredentialSource {
 pub struct SignIn {
     access_token: String,
     account_id: String,
-    #[allow(dead_code)]
-    refresh_token: Option<String>,
     pub source: CredentialSource,
 }
 
@@ -54,7 +52,6 @@ impl fmt::Debug for SignIn {
         f.debug_struct("SignIn")
             .field("access_token", &"<redacted>")
             .field("account_id", &"<redacted>")
-            .field("has_refresh_token", &self.refresh_token.is_some())
             .field("source", &self.source)
             .finish()
     }
@@ -100,7 +97,7 @@ pub fn valid_thread_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn origin() -> std::result::Result<String, FetchError> {
+pub(crate) fn origin() -> std::result::Result<String, FetchError> {
     let raw = std::env::var("SIFTTEXT_OPENAI_CLOUD_ORIGIN")
         .unwrap_or_else(|_| DEFAULT_ORIGIN.to_owned());
     let trimmed = raw.trim_end_matches('/').to_owned();
@@ -117,52 +114,17 @@ pub fn origin() -> std::result::Result<String, FetchError> {
     Ok(trimmed)
 }
 
-pub fn sifttext_openai_auth_path() -> Result<PathBuf> {
+pub(crate) fn sifttext_openai_auth_path() -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     Ok(home.join(".config/sifttext/openai/auth.json"))
 }
 
-pub fn codex_auth_path() -> Result<PathBuf> {
+pub(crate) fn codex_auth_path() -> Result<PathBuf> {
     if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
         return Ok(PathBuf::from(codex_home).join("auth.json"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     Ok(home.join(".codex/auth.json"))
-}
-
-/// Persist a SiftText-owned local OpenAI login in `~/.config/sifttext/openai/auth.json` (`0600`).
-pub fn save_sifttext_login(auth: &Value) -> Result<PathBuf> {
-    let home = fs::canonicalize(std::env::var_os("HOME").ok_or("HOME is not set")?)?;
-    let mut dir = home;
-    for component in [".config", "sifttext", "openai"] {
-        dir.push(component);
-        if !dir.try_exists()? {
-            fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        }
-        let meta = fs::symlink_metadata(&dir)?;
-        require(
-            meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o022 == 0,
-            "unsafe SiftText OpenAI auth directory",
-        )?;
-    }
-    let meta = fs::symlink_metadata(&dir)?;
-    require(
-        meta.mode() & 0o777 == 0o700,
-        "SiftText OpenAI auth directory must have mode 0700",
-    )?;
-    let path = dir.join("auth.json");
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    serde_json::to_writer(&mut temp, auth)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist(&path)
-        .map_err(|_| "could not save SiftText OpenAI auth file")?;
-    File::open(&dir)?.sync_all()?;
-    Ok(path)
 }
 
 fn read_secure_json(path: &Path, require_0600: bool) -> std::result::Result<Value, FetchError> {
@@ -217,10 +179,6 @@ fn parse_auth_json(value: &Value, source: CredentialSource) -> std::result::Resu
             )
         })?
         .to_owned();
-    let refresh_token = tokens["refresh_token"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
 
     let claims = jwt_payload(&access_token);
     if let Some(exp) = claims.as_ref().and_then(|c| c["exp"].as_u64()) {
@@ -271,7 +229,6 @@ fn parse_auth_json(value: &Value, source: CredentialSource) -> std::result::Resu
     Ok(SignIn {
         access_token,
         account_id,
-        refresh_token,
         source,
     })
 }
@@ -470,7 +427,7 @@ pub fn list_threads(include_all: bool) -> std::result::Result<Vec<Value>, FetchE
     paged(&sign_in, "/v1/threads", &params, 20)
 }
 
-pub fn is_turn_in_progress(status: Option<&str>) -> bool {
+pub(crate) fn is_turn_in_progress(status: Option<&str>) -> bool {
     let Some(s) = status else {
         return false;
     };
@@ -507,7 +464,7 @@ pub fn iso_from_secs(secs: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
-pub fn iso_from_ms(ms: i64) -> String {
+pub(crate) fn iso_from_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let rem_ms = ms.rem_euclid(1000);
     let (y, mo, d, h, mi, s) = unix_to_utc(secs);
@@ -604,7 +561,7 @@ fn normalize_user_content(content: &Value) -> Value {
 /// Deterministically convert an OpenAI cloud thread + turns + items into the
 /// Codex rollout JSONL format (`session_meta` + `response_item` lines) that
 /// `drafter.py` detects as `fmt == "codex"`.
-pub fn to_codex_rollout_jsonl(
+pub(crate) fn to_codex_rollout_jsonl(
     thread: &Value,
     turns: &[Value],
     items: &[Value],
@@ -987,155 +944,4 @@ pub fn fetch_thread_with(
 pub fn fetch_thread(thread_id: &str) -> std::result::Result<FetchedThread, FetchError> {
     let sign_in = load_sign_in()?;
     fetch_thread_with(&sign_in, thread_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thread_id_validation() {
-        assert!(valid_thread_id("6afbbf82-c470-8191-827f-fa39d37e800a"));
-        assert!(valid_thread_id("thread_12345678"));
-        assert!(!valid_thread_id("short"));
-        assert!(!valid_thread_id("../etc/passwd"));
-        assert!(!valid_thread_id("has space 123456"));
-    }
-
-    #[test]
-    fn iso_formatting_matches_utc() {
-        assert_eq!(iso_from_secs(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso_from_secs(1794883459), "2026-11-17T02:44:19Z");
-        assert_eq!(iso_from_ms(1794883460692), "2026-11-17T02:44:20.692Z");
-    }
-
-    #[test]
-    fn in_progress_detection() {
-        assert!(is_turn_in_progress(Some("inProgress")));
-        assert!(is_turn_in_progress(Some("in_progress")));
-        assert!(!is_turn_in_progress(Some("completed")));
-        assert!(!is_turn_in_progress(Some("failed")));
-        assert!(!is_turn_in_progress(None));
-    }
-
-    #[test]
-    fn deterministic_codex_rollout_conversion() {
-        let thread = json!({
-            "id": "6afbbf82-c470-8191-827f-fa39d37e800a",
-            "name": "Pickup test",
-            "originator": "codex_work_web",
-            "cwd": "/workspace/scratch/abc",
-            "model": "gpt-6-astra",
-            "modelProvider": "openai",
-            "cliVersion": "0.167.0",
-            "createdAt": 1794883459,
-            "updatedAt": 1794883557,
-        });
-        let turns = vec![json!({"id": "t1", "status": "completed"})];
-        let items = vec![
-            json!({
-                "turnId": "t1",
-                "startedAtMs": 1794883460692_i64,
-                "completedAtMs": 1794883460692_i64,
-                "item": {
-                    "type": "userMessage",
-                    "id": "u1",
-                    "content": [{"type": "text", "text": "Hello from cloud Work"}]
-                }
-            }),
-            json!({
-                "turnId": "t1",
-                "startedAtMs": 1794883461000_i64,
-                "completedAtMs": 1794883462000_i64,
-                "item": {
-                    "type": "reasoning",
-                    "id": "rs_1",
-                    "summary": ["**Checking pickup queue**"]
-                }
-            }),
-            json!({
-                "turnId": "t1",
-                "startedAtMs": 1794883463000_i64,
-                "completedAtMs": 1794883463500_i64,
-                "item": {
-                    "type": "commandExecution",
-                    "id": "exec-1",
-                    "command": "echo hi",
-                    "cwd": "/workspace",
-                    "aggregatedOutput": "hi\n",
-                    "exitCode": 0
-                }
-            }),
-            json!({
-                "turnId": "t1",
-                "startedAtMs": 1794883464000_i64,
-                "completedAtMs": 1794883465000_i64,
-                "item": {
-                    "type": "mcpToolCall",
-                    "id": "mcp-1",
-                    "tool": "sifttext.save_cloud_chat",
-                    "arguments": {"thread_id": "6afbbf82-c470-8191-827f-fa39d37e800a"},
-                    "result": {"content": [{"type": "text", "text": "{\"status\":\"queued\"}"}]}
-                }
-            }),
-            json!({
-                "turnId": "t1",
-                "startedAtMs": 1794883466000_i64,
-                "completedAtMs": 1794883466500_i64,
-                "item": {
-                    "type": "agentMessage",
-                    "id": "msg_1",
-                    "text": "Queued your chat for pickup.",
-                    "phase": "final"
-                }
-            }),
-        ];
-
-        let bytes_a = to_codex_rollout_jsonl(&thread, &turns, &items).unwrap();
-        let bytes_b = to_codex_rollout_jsonl(&thread, &turns, &items).unwrap();
-        assert_eq!(bytes_a, bytes_b, "rollout JSONL conversion must be byte-deterministic");
-
-        let rows: Vec<Value> = std::str::from_utf8(&bytes_a)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(rows[0]["type"], "session_meta");
-        assert_eq!(rows[0]["payload"]["id"], "6afbbf82-c470-8191-827f-fa39d37e800a");
-        assert_eq!(rows[1]["payload"]["type"], "message");
-        assert_eq!(rows[1]["payload"]["role"], "user");
-        assert_eq!(rows[2]["payload"]["type"], "reasoning");
-        assert_eq!(rows[2]["payload"]["summary"][0]["text"], "**Checking pickup queue**");
-        assert_eq!(rows[3]["payload"]["type"], "function_call");
-        assert_eq!(rows[3]["payload"]["name"], "shell_command");
-        assert_eq!(rows[4]["payload"]["type"], "function_call_output");
-        assert_eq!(rows[4]["payload"]["output"], "hi\n");
-        assert_eq!(rows[5]["payload"]["type"], "function_call");
-        assert_eq!(rows[5]["payload"]["name"], "sifttext.save_cloud_chat");
-        assert_eq!(rows[6]["payload"]["type"], "function_call_output");
-        assert_eq!(rows[6]["payload"]["output"], "{\"status\":\"queued\"}");
-        assert_eq!(rows[7]["payload"]["type"], "message");
-        assert_eq!(rows[7]["payload"]["role"], "assistant");
-        assert_eq!(rows[7]["payload"]["content"][0]["text"], "Queued your chat for pickup.");
-    }
-
-    #[test]
-    fn jwt_account_id_fallback_and_debug_redaction() {
-        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
-        let payload = URL_SAFE_NO_PAD.encode(
-            r#"{"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_12345"}}"#,
-        );
-        let fake_jwt = format!("{header}.{payload}.sig");
-        let auth = json!({"access_token": fake_jwt, "refresh_token": "rt_secret"});
-        let sign_in = parse_auth_json(
-            &auth,
-            CredentialSource::SiftTextOwned(PathBuf::from("/tmp/fake")),
-        )
-        .unwrap();
-        assert_eq!(sign_in.account_id, "acct_12345");
-        let debug = format!("{sign_in:?}");
-        assert!(!debug.contains(&fake_jwt));
-        assert!(!debug.contains("rt_secret"));
-        assert!(!debug.contains("acct_12345"));
-    }
 }

@@ -174,7 +174,7 @@ fn safe_regular(path: &Path) -> Result<()> {
 // A knowledge view is a Git root. Refuse other folders before writing derived
 // state there; Snapshot::read still confirms the exact top level.
 fn knowledge_root(path: &Path) -> Result<PathBuf> {
-    let root = working_path(path, None)?;
+    let root = working_path(path)?;
     require(fs::symlink_metadata(root.join(".git")).is_ok(), "knowledge view must be its Git root")?;
     Ok(root)
 }
@@ -415,7 +415,7 @@ fn donor(path: &Path) -> Result<(Connection, PathBuf)> {
 // Ownership hashes remain useful after a processor upgrade. Read the retained
 // generation without refreshing away the removed owner's evidence.
 pub(crate) fn cached(path: &Path) -> Result<(Connection, PathBuf)> {
-    let root = working_path(path, None)?;
+    let root = working_path(path)?;
     crate::real_dir(&root.join(".sifttext"))?;
     let db = root.join(".sifttext/index.sqlite");
     for suffix in ["", "-wal", "-shm", "-journal"] {

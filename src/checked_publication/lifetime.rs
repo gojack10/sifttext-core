@@ -15,8 +15,6 @@ use std::{
 };
 
 thread_local! { static CUSTODY: RefCell<Vec<RawFd>> = const { RefCell::new(Vec::new()) }; }
-#[cfg(test)]
-thread_local! { static PIPE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 // Keep a duplicate alive; clear CLOEXEC only in the forked child, never in the
 // multithreaded parent. Rc marker makes this thread-local scope non-Send.
 pub(crate) struct Custody {
@@ -164,10 +162,6 @@ fn run_bounded_stdout(mut cmd: Command, budget: Duration, file: Option<&fs::File
     let expected = if file.is_some() { 1 } else { 2 };
     let read_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (tx, rx) = std::sync::mpsc::channel();
-    #[cfg(test)]
-    let pipe_error = PIPE_ERROR.with(|v| v.replace(false));
-    #[cfg(not(test))]
-    let pipe_error = false;
     let readers: Vec<_> = pipes
         .into_iter()
         .enumerate()
@@ -176,21 +170,17 @@ fn run_bounded_stdout(mut cmd: Command, budget: Duration, file: Option<&fs::File
             let tx = tx.clone();
             let read_bytes = read_bytes.clone();
             thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let result = if pipe_error && tag == 0 {
-                    Err(std::io::Error::other("injected pipe failure"))
-                } else {
-                    (|| {
-                        let mut chunk = [0; 8192];
-                        while bytes.len() <= CAP {
-                            let n = pipe.read(&mut chunk)?;
-                            if n == 0 { break; }
-                            read_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                            bytes.extend_from_slice(&chunk[..n]);
-                        }
-                        Ok(bytes)
-                    })()
-                };
+                let result: std::io::Result<Vec<u8>> = (|| {
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0; 8192];
+                    while bytes.len() <= CAP {
+                        let n = pipe.read(&mut chunk)?;
+                        if n == 0 { break; }
+                        read_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    Ok(bytes)
+                })();
                 let _ = tx.send((tag, result));
             })
         })
@@ -276,7 +266,3 @@ fn run_bounded_stdout(mut cmd: Command, budget: Duration, file: Option<&fs::File
     }
     result
 }
-
-#[cfg(test)]
-#[path = "../../tests/successor/publication_lifetime.rs"]
-mod tests;

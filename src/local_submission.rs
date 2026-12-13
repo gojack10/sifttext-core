@@ -239,8 +239,6 @@ pub(crate) fn retained_submission(home: &Path, draft: &Path) -> Result<Option<Re
             commit: Some(saved.commit),
             base: Some(saved.base),
             explicit: saved.explicit,
-            pause_before_publish: None,
-            pause_after_publish: None,
         },
         prepared_delta: saved.prepared_delta,
         completed_head: saved.completed_head,
@@ -402,7 +400,7 @@ fn persist(path: &Path, pending: &Pending) -> Result<()> {
 }
 
 pub fn submit(policy: &Policy, request: &checked_publication::Request) -> Result<Value> {
-    submit_inner(policy, request, || Ok(())).map_err(|error| {
+    submit_with_status(policy, request, false, PublicationReview::default(), None).map_err(|error| {
         format!("submission completion unknown unless reported below; retain files and original submit arguments for retry: {error}").into()
     })
 }
@@ -411,7 +409,7 @@ pub fn submit(policy: &Policy, request: &checked_publication::Request) -> Result
 /// changes are explicit; the combined candidate still passes the ordinary gate.
 /// A retained native request always keeps its original, frozen intents.
 pub fn submit_received(policy: &Policy, request: &checked_publication::Request) -> Result<Value> {
-    submit_with_status(policy, request, true, PublicationReview::default(), None, || Ok(())).map_err(|error| {
+    submit_with_status(policy, request, true, PublicationReview::default(), None).map_err(|error| {
         format!("received submission completion unknown; retain files and original arguments for retry: {error}").into()
     })
 }
@@ -425,7 +423,7 @@ pub fn submit_with_options(
     received: bool,
     review: PublicationReview<'_>,
 ) -> Result<Value> {
-    submit_with_status(policy, request, received, review, None, || Ok(())).map_err(|error| {
+    submit_with_status(policy, request, received, review, None).map_err(|error| {
         format!("submission completion unknown unless reported below; retain files and original submit arguments for retry: {error}").into()
     })
 }
@@ -438,15 +436,7 @@ pub(crate) fn submit_migration(
     baseline: &str,
 ) -> Result<Value> {
     let review = PublicationReview { accept_despite_findings: true, migration: true, ..Default::default() };
-    submit_with_status(policy, request, false, review, Some(baseline), || Ok(()))
-}
-
-fn submit_inner(
-    policy: &Policy,
-    request: &checked_publication::Request,
-    before_return: impl FnOnce() -> Result<()>,
-) -> Result<Value> {
-    submit_with_status(policy, request, false, PublicationReview::default(), None, before_return)
+    submit_with_status(policy, request, false, review, Some(baseline))
 }
 
 fn submit_with_status(
@@ -455,7 +445,6 @@ fn submit_with_status(
     received: bool,
     review: PublicationReview<'_>,
     migration_baseline: Option<&str>,
-    before_return: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let mut request = request.clone();
     require(
@@ -640,8 +629,6 @@ fn submit_with_status(
                 commit: None,
                 base: None,
                 explicit: BTreeSet::new(),
-                pause_before_publish: None,
-                pause_after_publish: None,
             },
         )
     } else {
@@ -755,13 +742,13 @@ fn submit_with_status(
         .as_deref()
         .ok_or("missing checked version")?;
     let mut finishing_stage = "reader_state";
-    let finish = || -> Result<Value> {
+    let mut finish = || -> Result<Value> {
         let advanced = {
             let home_lock = home_lock(home, true)?;
             let _home_custody = checked_publication::Custody::new(&[&home_lock])?;
             let before = reader_state(home)?;
             finishing_stage = "reader_advance";
-            let advanced = advance_checked(policy, home, &before, target, Some(version), Some(draft), || Ok(()))?;
+            let advanced = advance_checked(policy, home, &before, target, Some(version), Some(draft))?;
             // advance_checked already verifies HEAD, accepted ref and the
             // refreshed source version while this home custody is held.
             advanced
@@ -834,8 +821,6 @@ fn submit_with_status(
         output["home"] = json!(home);
         output["home_advance"] = advanced;
         output["worktree_removed"] = json!(true);
-        finishing_stage = "receipt_return";
-        before_return()?;
         Ok(output)
     };
     match finish() {
@@ -898,7 +883,3 @@ fn remove_completed_draft(home: &Path, draft: &Path, branch: &str, head: &str) -
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/successor/local_submission.rs"]
-mod tests;

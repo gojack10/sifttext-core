@@ -168,7 +168,7 @@ fn completed(value: &Value) -> bool {
 }
 
 /// A false verdict on an incomplete service response is not a semantic finding.
-pub fn has_findings(response: &Value) -> bool {
+pub(crate) fn has_findings(response: &Value) -> bool {
     completed(response) && response["passed"] == false
 }
 
@@ -221,7 +221,7 @@ fn credit(value: &Value) -> String {
 }
 
 /// Exact checker prose/reason codes, followed by ID and credits. No invented explanation.
-pub fn render(value: &Value) -> String {
+pub(crate) fn render(value: &Value) -> String {
     render_result(value, true)
 }
 

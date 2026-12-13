@@ -61,13 +61,13 @@ fn oid(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-pub fn accepted_head(home: &Path) -> Result<String> {
+pub(crate) fn accepted_head(home: &Path) -> Result<String> {
     let head = git_stdout(home, &["rev-parse", "refs/heads/main"])?;
     oid(&head)?;
     Ok(head)
 }
 
-pub fn create_base_bundle(home: &Path) -> Result<(String, String)> {
+pub(crate) fn create_base_bundle(home: &Path) -> Result<(String, String)> {
     let base = accepted_head(home)?;
     let bundle = tempfile::Builder::new().prefix("sifttext-draft-base-").tempfile()?;
     let path = bundle.path().to_str().ok_or("non-UTF-8 bundle path")?;
@@ -269,8 +269,6 @@ pub fn apply_bundle_and_artifacts(
                 commit: Some(commit.to_owned()),
                 base: Some(local_head.clone()),
                 explicit: BTreeSet::new(),
-                pause_before_publish: None,
-                pause_after_publish: None,
             },
         )?;
         let _ = git_stdout(home, &["update-ref", "-d", &temp_ref]);

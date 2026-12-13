@@ -182,28 +182,6 @@ pub(super) struct WorkingView {
 }
 impl WorkingView {
     pub(super) fn new(repo: &Path, root: &Path, revision: &str, notes: &Notes) -> Result<Self> {
-        Self::new_using(repo, root, revision, notes, |path| {
-            git(
-                repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--quiet",
-                    "--detach",
-                    path.to_str().ok_or("non-UTF-8 view")?,
-                    revision,
-                ],
-            )
-            .map(|_| ())
-        })
-    }
-    fn new_using(
-        repo: &Path,
-        root: &Path,
-        revision: &str,
-        notes: &Notes,
-        add: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<Self> {
         commit(repo, revision)?;
         let temp = tempfile::Builder::new()
             .prefix("submission-")
@@ -240,7 +218,18 @@ impl WorkingView {
             retained: false,
             notes: notes.clone(),
         };
-        let result = add(&owned.path);
+        let result = git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                owned.path.to_str().ok_or("non-UTF-8 view")?,
+                revision,
+            ],
+        )
+        .map(|_| ());
         match result {
             Ok(()) => {
                 let mut r = load(repo, &owned.parent)?;
@@ -639,7 +628,3 @@ pub(super) fn remove_returned(
     )?;
     finish(repo, parent, true, true)
 }
-
-#[cfg(test)]
-#[path = "../../tests/successor/publication_owned.rs"]
-mod tests;

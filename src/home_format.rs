@@ -170,7 +170,7 @@ pub fn ensure(policy: &Policy, home: &Path) -> Result<()> {
     let request = crate::checked_publication::Request {
         repo: home.clone(), accepted_ref: "refs/heads/main".into(),
         draft: Some(pending.draft.clone()), commit: pending.commit.clone(), base: Some(pending.base.clone()),
-        explicit: pending.explicit.clone(), pause_before_publish: None, pause_after_publish: None,
+        explicit: pending.explicit.clone(),
     };
     let baseline = pending.baseline.as_deref().ok_or("missing imported baseline")?;
     let mut receipt = local::submit_migration(policy, &request, baseline)?;

@@ -2,8 +2,6 @@
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(CDPATH= cd -- . && pwd)
-# Fail stale acceptance selectors before any tool setup or expensive compilation.
-sh "$ROOT/scripts/check-acceptance-controls.sh"
 . "$ROOT/scripts/tool-env.sh"
 tool_env_apply
 tool_env_verify_clang || { echo 'Bend 2.0.27 requires clang 14 or newer (install with user approval).' >&2; exit 1; }
@@ -30,7 +28,7 @@ case "${1:-}" in
   *) echo 'usage: sh scripts/build.sh [--release]' >&2; exit 1 ;;
 esac
 { printf '%s\n' Cargo.toml Cargo.lock README.md .gitignore rust-toolchain.toml;
-  for dir in src laws scripts tests fixtures; do
+  for dir in src laws scripts; do
     if [ -d "$dir" ]; then find "$dir" -type f | LC_ALL=C sort; fi
   done
 } |

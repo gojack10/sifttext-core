@@ -812,8 +812,6 @@ pub(super) fn import(
             commit: Some(contribution.clone()),
             base: Some(base.local),
             explicit: BTreeSet::new(),
-            pause_before_publish: None,
-            pause_after_publish: None,
         },
     )?;
     if !["current", "saved", "recovered"]

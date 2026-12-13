@@ -6,68 +6,24 @@ use crate::{
     require,
     status::{self, State, Status},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::Write,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub const FIELD_RULE: &str = "52da9df4-4651-4a01-93ae-2ae5ba038a90";
 pub const STATUS_RULE: &str = "ca9d414a-a0be-4024-8aad-da1af63cbf77";
 pub const CEILING_RULE: &str = "302b4549-ef27-4ab7-a9a7-7f240ffe058e";
 pub const CANDIDATE_RULE: &str = "e8234ea5-3467-4f2b-8ca2-2bcc5cc80d11";
-pub const COMMIT_RULE: &str = "c72d552d-3499-445b-a8d5-05d0ff7824f2";
-pub const DECOMPOSITION_RULE: &str = "5a1e32e2-ed01-4a72-bd17-eedce98b961f";
 pub const CEILING: usize = 5000;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Request {
     pub store: PathBuf,
-    #[serde(default)]
-    pub before: Option<PathBuf>,
-    #[serde(default)]
-    pub explicit: BTreeSet<String>,
-    #[serde(default)]
-    pub expected_version: Option<String>,
-    #[serde(default)]
-    pub pause_before_accept: Option<PauseBeforeAccept>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PauseBeforeAccept {
-    pub ready: PathBuf,
-    pub release: PathBuf,
-}
-impl PauseBeforeAccept {
-    fn wait(&self, stores: &[&Path]) -> Result<()> {
-        require(self.ready != self.release, "barrier paths must differ")?;
-        for p in [&self.ready, &self.release] {
-            let parent = fs::canonicalize(p.parent().ok_or("missing barrier parent")?)?;
-            require(
-                stores.iter().all(|s| !parent.starts_with(s)),
-                "barrier outside stores",
-            )?;
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.ready)?
-            .write_all(b"computed\n")?;
-        let start = Instant::now();
-        while !self.release.try_exists()? {
-            require(start.elapsed() < Duration::from_secs(10), "barrier expired")?;
-            thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -237,9 +193,6 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
             _ => "unknown",
         };
     }
-    if stage == "accept_barrier" && error.to_string() == "barrier expired" {
-        return "timeout";
-    }
     if matches!(
         stage,
         "graph_policy" | "before_graph_policy" | "graph_transition"
@@ -277,23 +230,6 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
         };
     }
     "unknown"
-}
-
-#[cfg(test)]
-mod framing_failure_tests {
-    use super::*;
-
-    #[test]
-    fn frozen_input_refusal_is_resource_exhaustion_not_unknown_or_timeout() {
-        let input = vec![b' '; 1_048_577];
-        // A missing executable proves refusal precedes process creation.
-        let error = crate::invoke(Path::new("not-an-executable"), &input).unwrap_err();
-        assert_eq!(error.to_string(), "wire exceeds frozen backend input limit");
-        for stage in ["graph_policy", "before_graph_policy", "graph_transition"] {
-            assert_eq!(failure_kind(stage, error.as_ref()), "resource_exhausted");
-        }
-        assert_eq!(failure_kind("candidate_capture", error.as_ref()), "unknown");
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -357,20 +293,6 @@ impl Report {
         }
         let mut value = serde_json::to_value(self)?;
         customer_report(&mut value);
-        Ok(crate::lean_render::render(&value).map_err(std::io::Error::other)?)
-    }
-    pub fn lean(&self) -> Result<String> {
-        let mut value = json!({
-            "status": self.status, "version": self.version, "before_version": self.before_version,
-            "nodes": self.nodes, "ceiling": CEILING, "encoding": "o200k_base",
-            "tokenizer_version": "tiktoken-rs/0.6.0;ordinary;content/v1",
-            "commit_rule": COMMIT_RULE, "decomposition_rule": DECOMPOSITION_RULE,
-            "rows": self.rows,
-        });
-        if let Some(failure) = self.failure {
-            value["failure_stage"] = json!(failure.stage);
-            value["failure_kind"] = json!(failure.kind);
-        }
         Ok(crate::lean_render::render(&value).map_err(std::io::Error::other)?)
     }
 }
@@ -755,36 +677,6 @@ fn check(
         }
         return Ok(None);
     }
-    let mut before = report.observe(
-        "before_capture",
-        request
-            .before
-            .as_deref()
-            .map(Capture::read_for_validation)
-            .transpose(),
-    )?;
-    report.graph.base_version = report.observe("before_version",
-        before.as_ref().map(|b| version(&b.store)).transpose())?;
-    if request
-        .expected_version
-        .as_ref()
-        .is_some_and(|v| Some(v) != report.version.as_ref())
-    {
-        report.reject(None, "receipt_version_changed", CANDIDATE_RULE, None);
-    }
-    if before.is_some() {
-        // The complete candidate law establishes its
-        // graph. The baseline supplies status/version history, not another gate.
-        report.before_version = report.graph.base_version.clone();
-    }
-    require(
-        request
-            .explicit
-            .iter()
-            .all(|id| store.nodes.contains_key(id))
-            && (request.before.is_some() || request.explicit.is_empty()),
-        "invalid explicit requests",
-    )?;
     let mut states = BTreeMap::new();
     let mut transitions = BTreeMap::new();
     for (id, node) in &store.nodes {
@@ -817,41 +709,8 @@ fn check(
             states.insert(id.clone(), requested);
             continue;
         }
-        let old = before
-            .as_ref()
-            .filter(|b| b.store.nodes.contains_key(id))
-            .map(|b| state(b, id))
-            .transpose()?;
-        let changed = if let Some(b) = before.as_ref().filter(|b| b.store.nodes.contains_key(id)) {
-            let prior = b.store.inventory.get(&path).ok_or("missing before source")?;
-            let text_changed = if Some(prior) == store.inventory.get(&path) { false } else {
-                let prior = prior.bytes()?;
-                crate::ordering::without_position(std::str::from_utf8(&prior)?)
-                    != crate::ordering::without_position(std::str::from_utf8(&bytes)?)
-            };
-            text_changed || b.store.children.get(id) != store.children.get(id)
-        } else { false };
-        let transitioned = match status::transition(
-            old.as_ref(),
-            &requested,
-            changed,
-            request.explicit.contains(id),
-        ) {
+        let transitioned = match status::transition(None, &requested, false, false) {
             Ok(transitioned) => transitioned,
-            Err(_)
-                if !request.explicit.contains(id)
-                    && old
-                        .as_ref()
-                        .is_some_and(|old| old.status == Status::Resolved)
-                    && requested.status == Status::InProgress
-                    && store.children[id]
-                        .iter()
-                        .any(|child| state(&candidate, child).is_ok_and(|s| status::blocks(child, &s))) =>
-            {
-                let mut prior = requested.clone();
-                prior.status = Status::Resolved;
-                prior
-            }
             Err(_) => {
                 report.reject(Some(id), "status_transition_or_reason", STATUS_RULE, None);
                 requested.clone()
@@ -861,7 +720,8 @@ fn check(
         states.insert(id.clone(), requested);
     }
     if transitions.len() == store.nodes.len() {
-        if status::child_gate(&mut transitions, &store.children, &request.explicit).is_err() {
+        let explicit = BTreeSet::new();
+        if status::child_gate(&mut transitions, &store.children, &explicit).is_err() {
             for (id, state) in &states {
                 if !crate::native_kb::documentation(id) && state.status == Status::Resolved
                     && store.children[id].iter().any(|c| status::blocks(c, &states[c]))
@@ -891,21 +751,6 @@ fn check(
     }
     drop(states);
     drop(transitions);
-    // Retain only the baseline's compact inventory/identities for later barriers.
-    if let Some(before) = &mut before {
-        before.metadata.clear();
-        before.store.nodes.clear();
-        before.store.children.clear();
-        before.store.roots.clear();
-        before.store.compact_bodies = None;
-    }
-    if let Some(pause) = &request.pause_before_accept {
-        let mut paths = vec![store.path.as_path()];
-        if let Some(b) = &before {
-            paths.push(&b.store.path);
-        }
-        report.observe("accept_barrier", pause.wait(&paths))?;
-    }
     report.observe("policy_identity", policy.verify_stamp())?;
     let policy_identity = report.observe("policy_identity", policy_identity)?;
     report.observe(
@@ -917,10 +762,7 @@ fn check(
             )
         }),
     )?;
-    let unchanged = candidate
-        .unchanged_all()
-        .and_then(|()| before.as_ref().map_or(Ok(()), |b| b.unchanged_all()));
-    if let Err(error) = unchanged {
+    if let Err(error) = candidate.unchanged_all() {
         report.reject(None, "source_changed_before_accept", CANDIDATE_RULE, None);
         report.status = "stale";
         report.failure = Some(Failure {

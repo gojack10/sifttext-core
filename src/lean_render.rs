@@ -27,7 +27,7 @@ pub fn render(document: &Value) -> Result<String, String> {
 }
 
 /// Append the exact rendered bytes, without a final LF or a second output-sized string.
-pub fn write_into(document: &Value, text: &mut String) -> Result<(), String> {
+pub(crate) fn write_into(document: &Value, text: &mut String) -> Result<(), String> {
     // serde_json has already collapsed duplicate keys; native rows come from typed data.
     let Value::Object(root) = document else {
         return Err("outline document must be a JSON object".to_owned());

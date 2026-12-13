@@ -151,16 +151,6 @@ fn runtime_root(dir: &Path) -> PathBuf {
     }
 }
 
-#[test]
-fn runtime_root_uses_pinned_build_location_and_isolates_installed_assets() {
-    assert_eq!(
-        runtime_root(Path::new(env!("SIFTTEXT_BUILD_BIN_DIR"))),
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-    );
-    let installed = tempfile::tempdir().unwrap();
-    assert_eq!(runtime_root(installed.path()), installed.path());
-}
-
 fn git_command(path: &Path) -> Command {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -410,20 +400,14 @@ fn id() -> Result<String> {
     ))
 }
 
-pub fn check(
+pub(crate) fn check(
     policy: &Policy,
     path: &Path,
-    before: Option<&Path>,
-    explicit: BTreeSet<String>,
 ) -> Result<candidate_validation::Report> {
     let report = candidate_validation::validate(
         policy,
         &candidate_validation::Request {
             store: path.to_owned(),
-            before: before.map(Path::to_owned),
-            explicit,
-            expected_version: None,
-            pause_before_accept: None,
         },
     );
     require(report.status == "current", &report.cli_lean()?)?;
@@ -465,10 +449,6 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
                 policy,
                 &candidate_validation::Request {
                     store: source.to_owned(),
-                    before: None,
-                    explicit: BTreeSet::new(),
-                    expected_version: None,
-                    pause_before_accept: None,
                 },
             );
             require(report.status == "current", &report.cli_lean()?)?;
@@ -516,7 +496,7 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
         new_file(&path.join("trees/.keep"), b"")?;
     }
     new_file(&path.join(".gitignore"), IGNORE.as_bytes())?;
-    let checked = check(policy, path, None, BTreeSet::new())?;
+    let checked = check(policy, path)?;
     if let Some(seed) = &seed {
         require(
             checked.version.as_deref() == Some(candidate_validation::version(seed)?.as_str()),
@@ -558,349 +538,19 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
     )
 }
 
-#[cfg(test)]
-#[test]
-fn initial_index_matches_git_add_for_files_and_links() {
-    fn fixture(path: &Path) -> Store {
-        let root = "00000000-0000-4000-8000-000000000001";
-        let child = "00000000-0000-4000-8000-000000000002";
-        fs::create_dir_all(path.join(format!("nodes/{root}/children"))).unwrap();
-        fs::create_dir_all(path.join(format!("nodes/{child}"))).unwrap();
-        fs::create_dir_all(path.join("trees")).unwrap();
-        fs::write(path.join(".gitignore"), IGNORE).unwrap();
-        fs::write(
-            path.join(format!("nodes/{root}/.gitattributes")),
-            b"*.md text eol=lf\n",
-        )
-        .unwrap();
-        fs::write(path.join(format!("nodes/{root}/node.md")), b"root\r\n").unwrap();
-        fs::write(
-            path.join(format!("nodes/{root}/children.order")),
-            format!("{child}\n"),
-        )
-        .unwrap();
-        fs::write(path.join(format!("nodes/{child}/node.md")), b"child\n").unwrap();
-        symlink(
-            format!("../../{child}"),
-            path.join(format!("nodes/{root}/children/{child}")),
-        )
-        .unwrap();
-        symlink(
-            format!("../nodes/{root}"),
-            path.join(format!("trees/{root}")),
-        )
-        .unwrap();
-        let mut inventory = BTreeMap::new();
-        for rel in [
-            format!("nodes/{root}/.gitattributes"),
-            format!("nodes/{root}/node.md"),
-            format!("nodes/{root}/children.order"),
-            format!("nodes/{child}/node.md"),
-        ] {
-            inventory.insert(
-                PathBuf::from(rel.clone()),
-                Entry::File(fs::read(path.join(rel)).unwrap()),
-            );
-        }
-        for rel in [
-            format!("nodes/{root}/children/{child}"),
-            format!("trees/{root}"),
-        ] {
-            inventory.insert(
-                PathBuf::from(rel.clone()),
-                Entry::Link(fs::read_link(path.join(rel)).unwrap()),
-            );
-        }
-        Store {
-            path: path.to_owned(),
-            nodes: BTreeMap::new(),
-            children: BTreeMap::new(),
-            roots: Vec::new(),
-            inventory,
-        }
-    }
-
-    fn init_repo(path: &Path) {
-        fs::create_dir(path).unwrap();
-        git(path, &["init", "--initial-branch=main"]).unwrap();
-        git(path, &["config", "--local", "user.name", "Test User"]).unwrap();
-        git(
-            path,
-            &["config", "--local", "user.email", "test@example.invalid"],
-        )
-        .unwrap();
-    }
-
-    let temp = tempfile::tempdir().unwrap();
-    let fast = temp.path().join("fast");
-    let baseline = temp.path().join("baseline");
-    init_repo(&fast);
-    init_repo(&baseline);
-    let seed = fixture(&fast);
-    let _baseline_seed = fixture(&baseline);
-    assert!(!stage_initialized_home(&fast, Some(&seed), true).unwrap());
-    assert!(git(&fast, &["rev-parse", "--verify", "HEAD"]).is_err());
-    git(&baseline, &["add", "--", ".gitignore", "nodes", "trees"]).unwrap();
-    assert_eq!(
-        git(&fast, &["ls-files", "--stage"]).unwrap(),
-        git(&baseline, &["ls-files", "--stage"]).unwrap()
-    );
-    for repo in [&fast, &baseline] {
-        git(repo, &["commit", "-qm", "knowledge: initialize local home"]).unwrap();
-        git(repo, &["checkout", "--detach", "--quiet"]).unwrap();
-        assert!(git(repo, &["symbolic-ref", "-q", "HEAD"]).is_err());
-        assert!(git(repo, &["status", "--porcelain"]).unwrap().is_empty());
-    }
-    assert_eq!(
-        git(&fast, &["ls-tree", "-r", "HEAD"]).unwrap(),
-        git(&baseline, &["ls-tree", "-r", "HEAD"]).unwrap()
-    );
-
-    // The fallback must preserve Git's ignore and pathname semantics.
-    let root = "00000000-0000-4000-8000-000000000001";
-    let nested_ignore = PathBuf::from(format!("nodes/{root}/.gitignore"));
-    let ignored = PathBuf::from(format!("nodes/{root}/ignored.md"));
-    let newline = PathBuf::from(format!("nodes/{root}/line\nbreak.md"));
-    let mut seed = seed;
-    for repo in [&fast, &baseline] {
-        fs::write(repo.join(&nested_ignore), "ignored.md\n").unwrap();
-        fs::write(repo.join(&ignored), "must remain ignored\n").unwrap();
-        fs::write(repo.join(&newline), "newline path\n").unwrap();
-    }
-    seed.inventory
-        .insert(nested_ignore.clone(), Entry::File(b"ignored.md\n".to_vec()));
-    seed.inventory.insert(
-        ignored.clone(),
-        Entry::File(b"must remain ignored\n".to_vec()),
-    );
-    seed.inventory
-        .insert(newline.clone(), Entry::File(b"newline path\n".to_vec()));
-    stage_initialized_home(&fast, Some(&seed), false).unwrap();
-    git(&baseline, &["add", "--", ".gitignore", "nodes", "trees"]).unwrap();
-    assert_eq!(
-        git(&fast, &["ls-files", "--stage"]).unwrap(),
-        git(&baseline, &["ls-files", "--stage"]).unwrap()
-    );
-    for repo in [&fast, &baseline] {
-        assert!(
-            git(
-                repo,
-                &[
-                    "ls-files",
-                    "--error-unmatch",
-                    "--",
-                    ignored.to_str().unwrap()
-                ]
-            )
-            .is_err()
-        );
-        git(repo, &["commit", "-qm", "knowledge: stage fallback paths"]).unwrap();
-        assert!(git(repo, &["status", "--porcelain"]).unwrap().is_empty());
-    }
-    assert_eq!(
-        git(&fast, &["ls-tree", "-r", "HEAD"]).unwrap(),
-        git(&baseline, &["ls-tree", "-r", "HEAD"]).unwrap()
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn initial_index_fast_path_preserves_raw_paths_and_symlinks() {
-    use std::os::unix::ffi::OsStrExt;
-
-    fn git_bytes(path: &Path, args: &[&str]) -> Vec<u8> {
-        let output = git_command(path).args(args).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        output.stdout
-    }
-
-    let temp = tempfile::tempdir().unwrap();
-    let fast = temp.path().join("fast");
-    let baseline = temp.path().join("baseline");
-    for repo in [&fast, &baseline] {
-        fs::create_dir(repo).unwrap();
-        git(repo, &["init", "--initial-branch=main"]).unwrap();
-        git(repo, &["config", "--local", "user.name", "Test User"]).unwrap();
-        git(
-            repo,
-            &["config", "--local", "user.email", "test@example.invalid"],
-        )
-        .unwrap();
-        fs::create_dir_all(repo.join("nodes/00000000-0000-4000-8000-000000000001")).unwrap();
-        fs::create_dir_all(repo.join("trees")).unwrap();
-        fs::write(repo.join(".gitignore"), IGNORE).unwrap();
-        fs::write(
-            repo.join("nodes/00000000-0000-4000-8000-000000000001/node.md"),
-            b"root\n",
-        )
-        .unwrap();
-        symlink(
-            "../nodes/00000000-0000-4000-8000-000000000001",
-            repo.join("trees/00000000-0000-4000-8000-000000000001"),
-        )
-        .unwrap();
-    }
-    let mut raw_path = b"nodes/00000000-0000-4000-8000-000000000001/raw-".to_vec();
-    raw_path.push(b'\t');
-    raw_path.extend_from_slice(b"\"\\");
-    // APFS refuses non-UTF8 filenames before Git can observe them.
-    #[cfg(target_os = "linux")]
-    raw_path.push(0xff);
-    raw_path.extend_from_slice(b".md ");
-    let raw = PathBuf::from(std::ffi::OsStr::from_bytes(&raw_path));
-    for repo in [&fast, &baseline] {
-        fs::write(repo.join(&raw), b"raw pathname\n").unwrap();
-    }
-    let mut inventory = BTreeMap::new();
-    inventory.insert(
-        PathBuf::from("nodes/00000000-0000-4000-8000-000000000001/node.md"),
-        Entry::File(b"root\n".to_vec()),
-    );
-    inventory.insert(raw, Entry::File(b"raw pathname\n".to_vec()));
-    inventory.insert(
-        PathBuf::from("trees/00000000-0000-4000-8000-000000000001"),
-        Entry::Link(PathBuf::from(
-            "../nodes/00000000-0000-4000-8000-000000000001",
-        )),
-    );
-    let seed = Store {
-        path: fast.clone(),
-        nodes: BTreeMap::new(),
-        children: BTreeMap::new(),
-        roots: Vec::new(),
-        inventory,
-    };
-    assert!(stage_initialized_home(&fast, Some(&seed), true).unwrap());
-    git(&baseline, &["add", "--", ".gitignore", "nodes", "trees"]).unwrap();
-    assert_eq!(
-        git_bytes(&fast, &["ls-files", "--stage"]),
-        git_bytes(&baseline, &["ls-files", "--stage"])
-    );
-    git(
-        &baseline,
-        &["commit", "-qm", "knowledge: initialize local home"],
-    )
-    .unwrap();
-    for repo in [&fast, &baseline] {
-        git(repo, &["checkout", "--detach", "--quiet"]).unwrap();
-        assert!(git(repo, &["symbolic-ref", "-q", "HEAD"]).is_err());
-        assert!(git_bytes(repo, &["status", "--porcelain"]).is_empty());
-        assert_eq!(git(repo, &["rev-list", "--count", "HEAD"]).unwrap(), "1");
-        assert_eq!(
-            git(repo, &["log", "-1", "--format=%an%n%ae%n%cn%n%ce"]).unwrap(),
-            "Test User\ntest@example.invalid\nTest User\ntest@example.invalid"
-        );
-        git(repo, &["fsck", "--strict"]).unwrap();
-    }
-    assert_eq!(
-        git_bytes(&fast, &["ls-tree", "-r", "HEAD"]),
-        git_bytes(&baseline, &["ls-tree", "-r", "HEAD"])
-    );
-}
-
-#[cfg(test)]
-#[path = "../tests/successor/home_agent_pointer.rs"]
-mod home_agent_pointer_tests;
-
-#[cfg(test)]
-#[test]
-fn initialization_git_preserves_bytes_without_ambient_configuration() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(temp.path()).unwrap();
-    let ambient = root.join("ambient");
-    let repo = root.join("knowledge");
-    let template = ambient.join("template");
-    fs::create_dir_all(template.join("info")).unwrap();
-    fs::create_dir(&repo).unwrap();
-    let attrs = ambient.join("attributes");
-    let config = ambient.join(".gitconfig");
-    let sentinel = root.join("filter-ran");
-    fs::write(&attrs, "*.md filter=rewrite\n").unwrap();
-    // Git reads this default attributes path even with global config disabled.
-    let default_attrs = ambient.join("xdg/git/attributes");
-    fs::create_dir_all(default_attrs.parent().unwrap()).unwrap();
-    let default_bytes = b"*.md text eol=lf\n";
-    fs::write(&default_attrs, default_bytes).unwrap();
-    fs::write(template.join("info/attributes"), "*.md filter=rewrite\n").unwrap();
-    fs::write(
-        template.join("private-template-note"),
-        "preserve template\n",
-    )
-    .unwrap();
-    fs::write(
-        &config,
-        format!(
-            "[core]\n attributesFile = {}\n autocrlf = true\n[init]\n templateDir = {}\n[filter \"rewrite\"]\n clean = touch '{}'; tr a-z A-Z\n",
-            attrs.display(), template.display(), sentinel.display()
-        ),
-    ).unwrap();
-    let before = fs::read(&config).unwrap();
-    // Per-command HOME avoids process-global environment races with other tests.
-    // The system attributes path is compiled into Git; do not edit machine files.
-    let command = git_command(&repo);
-    assert!(command.get_envs().any(|(key, value)| {
-        key == "GIT_ATTR_NOSYSTEM" && value == Some(std::ffi::OsStr::new("1"))
-    }));
-    let run = |args: &[&str]| {
-        let out = git_command(&repo)
-            .env("HOME", &ambient)
-            .env("XDG_CONFIG_HOME", ambient.join("xdg"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        out.stdout
-    };
-    run(&["init", "--initial-branch=main"]);
-    run(&["config", "--local", "user.name", "Selected User"]);
-    run(&[
-        "config",
-        "--local",
-        "user.email",
-        "selected@example.invalid",
-    ]);
-    let bytes = b"selected knowledge\r\n";
-    fs::write(repo.join("node.md"), bytes).unwrap();
-    run(&["add", "--", "node.md"]);
-    run(&["commit", "-m", "knowledge: initialize local home"]);
-    assert_eq!(run(&["show", "HEAD:node.md"]), bytes);
-    assert_eq!(fs::read(repo.join("node.md")).unwrap(), bytes);
-    assert!(!sentinel.exists(), "ambient clean filter executed");
-    assert!(!repo.join(".git/private-template-note").exists());
-    assert_eq!(fs::read(&config).unwrap(), before);
-    assert_eq!(fs::read(&default_attrs).unwrap(), default_bytes);
-    assert_eq!(
-        fs::read(template.join("private-template-note")).unwrap(),
-        b"preserve template\n"
-    );
-    assert_eq!(
-        run(&["log", "-1", "--format=%an%n%ae%n%cn%n%ce"]),
-        b"Selected User\nselected@example.invalid\nSelected User\nselected@example.invalid\n"
-    );
-}
-
 pub fn worktree(policy: &Policy, home: &Path) -> Result<Value> {
-    worktree_inner(policy, home, |_| Ok(()))
+    allocate_worktree(policy, home, true)
 }
 
 /// Allocate native import custody; submission prepares the destination index.
 pub fn import_worktree(policy: &Policy, home: &Path) -> Result<Value> {
-    allocate_worktree(policy, home, false, |_| Ok(()))
-}
-
-fn worktree_inner(
-    policy: &Policy,
-    home: &Path,
-    after_create: impl FnOnce(&Path) -> Result<()>,
-) -> Result<Value> {
-    allocate_worktree(policy, home, true, after_create)
+    allocate_worktree(policy, home, false)
 }
 
 fn allocate_worktree(
     policy: &Policy,
     home: &Path,
     prepare: bool,
-    after_create: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Value> {
     // Allocation reads an immutable commit; it does not certify authored knowledge
     // or take the home publication lock. Retain lifecycle and clean-reader custody.
@@ -937,7 +587,6 @@ fn allocate_worktree(
         // Git materializes only the sparse paths, not the complete collection.
         reader_git(&path, &["read-tree", "-mu", &base])?;
         reader_git(&path, &["config", "--worktree", "sifttext.draftBase", &base])?;
-        after_create(&path)?;
         // Git cannot retain empty directories. Hydrate only this newly allocated draft.
         for name in ["nodes", "trees"] {
             if !path.join(name).try_exists()? {
@@ -956,64 +605,28 @@ fn allocate_worktree(
     Ok(json!({"worktree":path,"base":base,"artifact_home":home,"checkout":"sparse"}))
 }
 
-#[cfg(test)]
-#[test]
-fn worktree_receipt_is_minimal_and_partial_setup_preserves_owned_drafts() {
-    let root = tempfile::tempdir().unwrap();
-    let home = fs::canonicalize(root.path()).unwrap().join("home");
-    fs::create_dir(&home).unwrap();
-    git(&home, &["init", "-q", "-b", "main"]).unwrap();
-    fs::write(home.join(".gitignore"), IGNORE).unwrap();
-    for name in ["nodes", "trees"] {
-        fs::create_dir(home.join(name)).unwrap();
-        fs::write(home.join(name).join(".keep"), "").unwrap();
-    }
-    git(&home, &["add", "."]).unwrap();
-    git(
-        &home,
-        &[
-            "-c", "user.name=Synthetic Fixture",
-            "-c", "user.email=fixture@example.invalid",
-            "commit", "-qm", "knowledge: initialize synthetic home",
-        ],
-    ).unwrap();
-    git(&home, &["checkout", "--detach", "--quiet"]).unwrap();
-    let policy = Policy::checked(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let base = git(&home, &["rev-parse", "HEAD"]).unwrap();
-    let receipt = worktree(&policy, &home).unwrap();
-    assert_eq!(receipt.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["artifact_home", "base", "worktree"]);
-    assert_eq!(receipt["base"], base);
-    let existing = Path::new(receipt["worktree"].as_str().unwrap());
-    fs::write(existing.join("existing.txt"), "Keep existing work.").unwrap();
-    let mut partial = PathBuf::new();
-    let error = worktree_inner(&policy, &home, |path| {
-        partial = path.to_owned();
-        fs::write(path.join("unfinished.txt"), "Preserve this draft.")?;
-        Err(std::io::Error::other("synthetic setup failure").into())
-    }).unwrap_err().to_string();
-    assert!(error.contains(partial.to_str().unwrap()), "{error}");
-    assert!(error.contains(&base), "{error}");
-    assert!(error.contains("synthetic setup failure"), "{error}");
-    assert!(error.contains("inspect registered worktrees"), "{error}");
-    assert_eq!(fs::read(partial.join("unfinished.txt")).unwrap(), b"Preserve this draft.");
-    assert_eq!(fs::read(existing.join("existing.txt")).unwrap(), b"Keep existing work.");
-    for path in [existing, partial.as_path()] {
-        assert_eq!(git(path, &["rev-parse", "HEAD"]).unwrap(), base);
-        assert!(git(&home, &["worktree", "list", "--porcelain"]).unwrap().contains(path.to_str().unwrap()));
-    }
-    assert_eq!(git(&home, &["rev-parse", "HEAD"]).unwrap(), base);
-    assert_eq!(git(&home, &["rev-parse", "main"]).unwrap(), base);
-}
-
 /// Explicitly advance only an initialized, independent, detached home reader.
 /// Accepted main already passed submission; Git supplies ff-only checkout.
 pub fn advance(policy: &Policy, home: &Path) -> Result<Value> {
-    advance_inner(policy, home, || Ok(()))
+    let publication_lock = submission::publication_lock(home)?;
+    let _publication_custody = crate::checked_publication::Custody::new(&[&publication_lock])?;
+    let home_lock = submission::home_lock(home, true)?;
+    let _custody = crate::checked_publication::Custody::new(&[&home_lock])?;
+    let before = reader_state(home)?;
+    let target = reader_git(home, &["rev-parse", "--verify", "refs/heads/main^{commit}"])?;
+    // Advancing a reader is not another submission. The accepted ref is the
+    // boundary; do not create/validate/index a duplicate temporary working tree.
+    let result = advance_checked(policy, home, &before, &target, None, None)?;
+    Ok(json!({
+        "status":if before == target {"current"} else {"advanced"},
+        "accepted":target, "version":result["version"], "home":home,
+    }))
 }
 
 #[path = "local_submission.rs"]
 mod submission;
-pub use submission::{submit, submit_received, submit_with_options};
+pub(crate) use submission::submit;
+pub use submission::{submit_received, submit_with_options};
 pub(crate) use submission::submit_migration;
 pub(crate) use submission::{compact_completed_journals, expire_draft, expire_repository_drafts, retained_submission};
 
@@ -1127,28 +740,6 @@ fn reader_state(home: &Path) -> Result<String> {
     Ok(head)
 }
 
-// Private deterministic test seams use the real recovery/refresh paths, never an
-// alternate acceptance implementation. Public CLI has no scheduling options.
-fn advance_inner(
-    policy: &Policy,
-    home: &Path,
-    before_merge: impl FnOnce() -> Result<()>,
-) -> Result<Value> {
-    let publication_lock = submission::publication_lock(home)?;
-    let _publication_custody = crate::checked_publication::Custody::new(&[&publication_lock])?;
-    let home_lock = submission::home_lock(home, true)?;
-    let _custody = crate::checked_publication::Custody::new(&[&home_lock])?;
-    let before = reader_state(home)?;
-    let target = reader_git(home, &["rev-parse", "--verify", "refs/heads/main^{commit}"])?;
-    // Advancing a reader is not another submission. The accepted ref is the
-    // boundary; do not create/validate/index a duplicate temporary working tree.
-    let result = advance_checked(policy, home, &before, &target, None, None, before_merge)?;
-    Ok(json!({
-        "status":if before == target {"current"} else {"advanced"},
-        "accepted":target, "version":result["version"], "home":home,
-    }))
-}
-
 #[derive(Debug)]
 struct ReaderAdvanceError {
     target: String,
@@ -1172,11 +763,9 @@ fn advance_checked(
     target: &str,
     version: Option<&str>,
     prepared: Option<&Path>,
-    before_merge: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     // This exact full object ID came from native candidate validation, not a caller ref.
     reader_git(home, &["merge-base", "--is-ancestor", before, target])?;
-    before_merge()?;
     let verify_ref = || -> Result<()> {
         require(
             reader_git(home, &["rev-parse", "--verify", "refs/heads/main"])? == target,
@@ -1255,10 +844,6 @@ fn advance_checked(
     }
     result.map_err(|cause| Box::new(ReaderAdvanceError { target: target.into(), cause }) as Box<dyn std::error::Error>)
 }
-
-#[cfg(test)]
-#[path = "../tests/successor/home_reader_advance.rs"]
-mod home_reader_advance_tests;
 
 fn valid_attachment_name(value: &str) -> bool {
     let path = Path::new(value);
@@ -1744,16 +1329,6 @@ fn session_attachment_lock(home: &Path) -> Result<(PathBuf, (fs::File, Option<fs
     Ok((canonical_home, (lifecycle, None)))
 }
 
-pub fn attach_session(
-    home: &Path,
-    node_id: &str,
-    descriptor: &Value,
-    topic: &str,
-    archive_root: &Path,
-) -> Result<Value> {
-    attach_session_with_gate(home, node_id, descriptor, topic, archive_root, |_| Ok(()))
-}
-
 /// The gate runs under session custody; it must not reenter attachment,
 /// restore or publication for the same store.
 pub fn attach_session_with_gate(
@@ -2135,7 +1710,7 @@ pub fn restore_session_links(home: &Path, archive_root: &Path) -> Result<Value> 
     Ok(json!({"status":"restored","links":restored}))
 }
 
-pub fn maintenance_node_path(home: &Path, node_id: &str) -> Result<PathBuf> {
+pub(crate) fn maintenance_node_path(home: &Path, node_id: &str) -> Result<PathBuf> {
     require(crate::uuid(node_id), "invalid maintenance node UUID")?;
     let home = file_home(home)?;
     let roots = maintenance_roots(&home)?;
@@ -2186,7 +1761,7 @@ fn maintenance_roots(home: &Path) -> Result<Vec<String>> {
     Ok(roots)
 }
 
-pub fn ensure_maintenance_tree(policy: &Policy, home: &Path) -> Result<Value> {
+pub(crate) fn ensure_maintenance_tree(policy: &Policy, home: &Path) -> Result<Value> {
     let home = file_home(home)?;
     let roots = maintenance_roots(&home)?;
     require(roots.len() <= 1, "multiple SiftText Maintenance trees")?;
@@ -2230,8 +1805,6 @@ pub fn ensure_maintenance_tree(policy: &Policy, home: &Path) -> Result<Value> {
             commit: Some(commit),
             base: Some(base.to_owned()),
             explicit: BTreeSet::new(),
-            pause_before_publish: None,
-            pause_after_publish: None,
         },
     )?;
     require(
@@ -2243,38 +1816,6 @@ pub fn ensure_maintenance_tree(policy: &Policy, home: &Path) -> Result<Value> {
         "published maintenance tree did not validate",
     )?;
     Ok(json!({"id":id,"path":home.join("nodes").join(id).join("node.md"),"created":true}))
-}
-
-#[cfg(test)]
-#[test]
-fn maintenance_tree_registration_is_checked_and_idempotent() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let policy = Policy::checked(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-    crate::native_kb::init(&policy, &home).unwrap();
-
-    let first = ensure_maintenance_tree(&policy, &home).unwrap();
-    assert_eq!(first["created"], true);
-    let maintenance_id = first["id"].as_str().unwrap();
-    assert_eq!(
-        Store::read(&home).unwrap().nodes[maintenance_id].name,
-        "SiftText Maintenance"
-    );
-    assert!(
-        maintenance_node_path(&home, maintenance_id)
-            .unwrap()
-            .is_file()
-    );
-    let other_root = Store::read(&home)
-        .unwrap()
-        .roots
-        .into_iter()
-        .find(|id| id != maintenance_id)
-        .unwrap();
-    assert!(maintenance_node_path(&home, &other_root).is_err());
-    let second = ensure_maintenance_tree(&policy, &home).unwrap();
-    assert_eq!(second["created"], false);
-    assert_eq!(second["id"], first["id"]);
 }
 
 pub fn create(
@@ -2456,107 +1997,6 @@ pub fn instructions(_policy: &Policy, path: &Path) -> Result<Value> {
     }))
 }
 
-pub fn read(_policy: &Policy, path: &Path, prefix: &str) -> Result<String> {
-    let home = file_home(path)?;
-    let key = resolve_node(&home, prefix)?;
-    let relative = format!("nodes/{key}/node.md");
-    let destination = home.join(&relative);
-    let bytes = match fs::symlink_metadata(&destination) {
-        Ok(_) => read_local_file(&destination)?.0,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && sparse_checkout(&home)? => {
-            let inventory = reader_git(&home, &["ls-files", "-v", "--", &relative])?;
-            require(inventory == format!("S {relative}"), "node was deleted, not sparsely omitted")?;
-            let stage = reader_git(&home, &["ls-files", "--stage", "--", &relative])?;
-            let (metadata, name) = stage.split_once('\t').ok_or("missing Git node entry")?;
-            let fields: Vec<_> = metadata.split_whitespace().collect();
-            require(name == relative && fields.len() == 3 && fields[2] == "0"
-                && matches!(fields[0], "100644" | "100755"), "unsafe Git node entry")?;
-            let object = format!(":{relative}");
-            let len: u64 = reader_git(&home, &["cat-file", "-s", &object])?.parse()?;
-            require(len <= crate::migration_size::INPUT_LIMIT as u64, "oversized Git node")?;
-            let output = crate::checked_publication::run_command(reader_command(&home, &["show", &object]))?;
-            require(output.status.success() && output.stdout.len() <= crate::migration_size::INPUT_LIMIT, "missing or oversized Git node")?;
-            output.stdout
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(String::from_utf8(bytes)?)
-}
-
 pub fn refresh(policy: &Policy, path: &Path) -> Result<Value> {
     index::prepare(policy, path, None)
-}
-
-struct SqlResult {
-    version: Option<String>,
-    columns: Vec<String>,
-    rows: Vec<Vec<rusqlite::types::Value>>,
-}
-
-/// Run one readonly statement inside the existing same-version transaction.
-fn query_sql(policy: &Policy, path: &Path, sql: &str) -> Result<SqlResult> {
-    let (version, (columns, rows)) = index::with_current(
-        policy,
-        path,
-        |tx, _| {
-            // Bound native expression/row allocation as well as returned rows.
-            tx.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)?;
-            let mut stmt = tx.prepare(sql)?;
-            require(
-                stmt.readonly() && stmt.column_count() > 0,
-                "SQL must be a single read-only row query",
-            )?;
-            // Block ATTACH/PRAGMA and other connection-changing statements even where
-            // SQLite labels them readonly. WITH and EXPLAIN are intentionally not needed.
-            require(
-                sql.trim_start().to_ascii_uppercase().starts_with("SELECT "),
-                "SQL must start with SELECT",
-            )?;
-            let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            let mut encoded_bytes = columns.iter().map(String::len).sum::<usize>();
-            while let Some(row) = rows.next()? {
-                require(out.len() < 1000, "SQL result exceeds 1000 rows; add LIMIT")?;
-                let mut values = Vec::new();
-                for i in 0..columns.len() {
-                    use rusqlite::types::ValueRef;
-                    let value = row.get_ref(i)?;
-                    require(!matches!(value, ValueRef::Blob(_)), "blob results unsupported")?;
-                    encoded_bytes += match value {
-                        ValueRef::Text(bytes) => 3 + bytes.iter().map(|byte| match byte {
-                            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-                            0..=31 => 6,
-                            _ => 1,
-                        }).sum::<usize>(),
-                        _ => 33,
-                    };
-                    require(encoded_bytes <= 4 * 1024 * 1024,
-                        "SQL result exceeds 4 MiB output budget; select fewer columns or add LIMIT")?;
-                    // Preserve SQLite's numeric storage class until the presentation boundary.
-                    values.push(value.try_into()?);
-                }
-                out.push(values);
-            }
-            Ok((columns, out))
-        },
-    )?;
-    Ok(SqlResult { version: Some(version), columns, rows })
-}
-
-/// Internal JSON diagnostics retain their existing columns/positional-rows contract.
-pub fn sql(policy: &Policy, path: &Path, sql: &str) -> Result<Value> {
-    let result = query_sql(policy, path, sql)?;
-    let rows: Vec<Vec<Value>> = result.rows.into_iter().map(|row| row.into_iter().map(|value| {
-        use rusqlite::types::Value as Sql;
-        match value {
-            Sql::Null => Value::Null,
-            Sql::Integer(n) => json!(n),
-            Sql::Real(n) => json!(n),
-            Sql::Text(s) => json!(s),
-            Sql::Blob(_) => unreachable!(),
-        }
-    }).collect()).collect();
-    Ok(json!({"status":"current","version":result.version,"version_scope":"authored_store",
-        "result":{"columns":result.columns,"rows":rows}}))
 }

@@ -26,7 +26,7 @@ pub fn sort(
     Ok(ranked.into_iter().map(|(_, id)| id).collect())
 }
 
-pub fn children(home: &Path, id: &str) -> Result<Vec<String>> {
+pub(crate) fn children(home: &Path, id: &str) -> Result<Vec<String>> {
     require(crate::uuid(id), "invalid parent UUID")?;
     let dir = home.join("nodes").join(id);
     require(position(std::str::from_utf8(&crate::read_regular(&dir.join("node.md"))?)?)?.is_some(),
@@ -49,7 +49,7 @@ pub fn children(home: &Path, id: &str) -> Result<Vec<String>> {
 }
 
 /// Change only the front-matter field, preserving every other authored byte.
-pub fn with_position(text: &str, value: u64) -> Result<String> {
+pub(crate) fn with_position(text: &str, value: u64) -> Result<String> {
     crate::parse_markdown(text)?;
     let mut result = String::new();
     let mut fence = 0;
@@ -76,7 +76,7 @@ pub fn with_position(text: &str, value: u64) -> Result<String> {
 }
 
 /// Display positions are structural metadata, not a new semantic checker input.
-pub fn without_position(text: &str) -> String {
+pub(crate) fn without_position(text: &str) -> String {
     let mut fence = 0;
     text.split_inclusive('\n')
         .filter(|line| {

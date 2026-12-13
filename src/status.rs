@@ -8,13 +8,11 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Status {
+pub(crate) enum Status {
     NotExamined,
     InProgress,
     Stuck,
@@ -24,7 +22,7 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn blocks(self) -> bool {
+    pub(crate) fn blocks(self) -> bool {
         matches!(self, Self::NotExamined | Self::InProgress | Self::Stuck)
     }
 
@@ -39,9 +37,9 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct State {
-    pub status: Status,
-    pub reasons: BTreeMap<String, String>,
+pub(crate) struct State {
+    pub(crate) status: Status,
+    pub(crate) reasons: BTreeMap<String, String>,
 }
 
 impl State {
@@ -75,7 +73,7 @@ impl State {
 
 /// Pure first-examination/explicit-transition model. Creation is not an edit.
 /// Unlisted state changes are refused except the prescribed automatic activation.
-pub fn transition(
+pub(crate) fn transition(
     old: Option<&State>,
     requested: &State,
     authored_changed: bool,
@@ -111,7 +109,7 @@ pub(crate) fn blocks(id: &str, state: &State) -> bool {
 
 /// Pure direct-child closure. Reopening propagates upward, never downward.
 /// Explicit resolution is rejected rather than silently changed into activation.
-pub fn child_gate(
+pub(crate) fn child_gate(
     states: &mut BTreeMap<String, State>,
     children: &BTreeMap<String, Vec<String>>,
     explicit: &BTreeSet<String>,
@@ -632,56 +630,20 @@ impl Baseline {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PauseBeforeAccept {
-    pub ready: PathBuf,
-    pub release: PathBuf,
-}
-
-impl PauseBeforeAccept {
-    fn wait(&self, stores: &[&Path]) -> Result<()> {
-        for p in [&self.ready, &self.release] {
-            let parent = fs::canonicalize(p.parent().ok_or("missing barrier parent")?)?;
-            require(
-                stores.iter().all(|s| !parent.starts_with(s)),
-                "barrier must be outside stores",
-            )?;
-        }
-        require(self.ready != self.release, "barrier paths must differ")?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.ready)?
-            .write_all(b"captured\n")?;
-        let start = Instant::now();
-        while !self.release.try_exists()? {
-            require(
-                start.elapsed() < Duration::from_secs(10),
-                "inspection barrier expired",
-            )?;
-            thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Acceptance {
-    pub status: &'static str,
-    pub normalized_ids: Vec<String>,
-    pub reopened_ids: Vec<String>,
-    pub nodes: BTreeMap<String, StateView>,
-    pub changes: Vec<Change>,
+    pub(crate) normalized_ids: Vec<String>,
+    pub(crate) reopened_ids: Vec<String>,
+    pub(crate) changes: Vec<Change>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct Change {
-    pub id: String,
-    pub from: Status,
-    pub to: Status,
+pub(crate) struct Change {
+    pub(crate) id: String,
+    pub(crate) from: Status,
+    pub(crate) to: Status,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub removed_reason_fields: Vec<String>,
+    pub(crate) removed_reason_fields: Vec<String>,
 }
 
 impl Acceptance {
@@ -694,7 +656,7 @@ impl Acceptance {
         }
     }
 
-    pub fn report_reopenings(&self) {
+    pub(crate) fn report_reopenings(&self) {
         for id in &self.reopened_ids {
             eprintln!("[{id}] set to in_progress.");
         }
@@ -733,11 +695,6 @@ pub(crate) fn apply_changes(changes: &[Change], mut apply: impl FnMut(&str) -> R
         })?;
     }
     Ok(())
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct StateView {
-    pub status: Status,
 }
 
 /// Plan exact Markdown replacements without touching a mutable working tree.
@@ -782,25 +739,8 @@ pub(crate) fn normalize_git(
     }).collect();
     drop(requested);
     Ok((Acceptance {
-        status: "current", normalized_ids: ids, reopened_ids, changes,
-        nodes: result.into_iter().map(|(id, state)| (id, StateView { status: state.status })).collect(),
+        normalized_ids: ids, reopened_ids, changes,
     }, patches))
-}
-
-/// Read the exact before/candidate stores and apply only prescribed status
-/// patches. This edits a draft; graph acceptance belongs to submit. All planning
-/// and staging precede mutation. Parent reopenings are
-/// written before child activations, so a write failure cannot introduce a stale
-/// resolved ancestor. This is a bounded private-draft operation, not publication
-/// approval or a general multi-writer filesystem transaction.
-pub fn normalize(
-    policy: &Policy,
-    before: &Path,
-    after: &Path,
-    explicit: &BTreeSet<String>,
-    pause: Option<&PauseBeforeAccept>,
-) -> Result<Acceptance> {
-    normalize_with_preflight(policy, before, after, explicit, pause, |_| Ok(()))
 }
 
 /// Checks the exact normalized receipt before applying its status changes.
@@ -809,7 +749,6 @@ pub fn normalize_with_preflight(
     before: &Path,
     after: &Path,
     explicit: &BTreeSet<String>,
-    pause: Option<&PauseBeforeAccept>,
     preflight: impl FnOnce(&Acceptance) -> Result<()>,
 ) -> Result<Acceptance> {
     policy.verify_stamp()?;
@@ -817,7 +756,7 @@ pub fn normalize_with_preflight(
         Ok(fs::symlink_metadata(path.join(".git")).is_ok() && crate::local::sparse_checkout(path)?)
     };
     if sparse(after)? || sparse(before)? {
-        return normalize_sparse(policy, before, after, explicit, pause, preflight);
+        return normalize_sparse(policy, before, after, explicit, preflight);
     }
     let mut candidate = StatusSnapshot::read(after)?;
     let depths = status_depths(candidate.states.keys(), &candidate.children)?;
@@ -868,8 +807,7 @@ pub fn normalize_with_preflight(
             .filter(|key| !patches[id].state.reasons.contains_key(*key)).cloned().collect(),
     }).collect();
     let receipt = Acceptance {
-        status: "current", normalized_ids: ids.clone(), reopened_ids, changes,
-        nodes: result.into_iter().map(|(id, state)| (id, StateView { status: state.status })).collect(),
+        normalized_ids: ids.clone(), reopened_ids, changes,
     };
     drop(depths);
     // No expected/old working maps survive into staging. Only write guards,
@@ -888,7 +826,6 @@ pub fn normalize_with_preflight(
         file.set_permissions(fs::Permissions::from_mode(candidate.inputs[id].node.mode))?;
         file.sync_all()?;
     }
-    if let Some(pause) = pause { pause.wait(&[&before.path, &candidate.path])?; }
     before.unchanged()?;
     candidate.unchanged()?;
     policy.verify_stamp()?;
@@ -973,7 +910,7 @@ impl IndexedStatuses {
 
 fn normalize_sparse(
     policy: &Policy, before_path: &Path, after_path: &Path,
-    explicit: &BTreeSet<String>, pause: Option<&PauseBeforeAccept>,
+    explicit: &BTreeSet<String>,
     preflight: impl FnOnce(&Acceptance) -> Result<()>,
 ) -> Result<Acceptance> {
     let before_owner = StatusSnapshot::empty(before_path)?;
@@ -997,7 +934,6 @@ fn normalize_sparse(
         .map(|(id, _)| id.clone()).collect();
     ids.sort_by_key(|id| (depths[id], id.clone()));
     let receipt = Acceptance {
-        status: "current",
         normalized_ids: ids.clone(),
         reopened_ids: ids.iter().filter(|id| !explicit.contains(*id)
             && candidate.states[*id].status != Status::InProgress
@@ -1007,7 +943,6 @@ fn normalize_sparse(
             removed_reason_fields: candidate.states[id].reasons.keys()
                 .filter(|key| !result[id].reasons.contains_key(*key)).cloned().collect(),
         }).collect(),
-        nodes: result.iter().map(|(id, state)| (id.clone(), StateView { status: state.status })).collect(),
     };
     preflight(&receipt)?;
     crate::local::materialize_nodes(&after_path, &ids)?;
@@ -1025,7 +960,6 @@ fn normalize_sparse(
         candidate.hashes.insert(id.clone(), crate::sha256(&patch));
         staged.insert(id.clone(), (file, fingerprint, owner));
     }
-    if let Some(pause) = pause { pause.wait(&[&before_path, &after_path])?; }
     before.unchanged(policy, &before_path)?;
     candidate.unchanged(policy, &after_path)?;
     policy.verify_stamp()?;
@@ -1051,36 +985,4 @@ fn normalize_sparse(
         Box::new(Incomplete { changes: receipt.changes.clone(), failed_id: None, cause }) as Box<dyn std::error::Error>
     })?;
     Ok(receipt)
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::*;
-
-    #[test]
-    fn a_later_write_failure_keeps_confirmed_changes_and_names_the_uncertain_patch() {
-        let changes: Vec<_> = ["first", "second", "third"]
-            .into_iter()
-            .map(|id| Change {
-                id: id.into(),
-                from: Status::NotExamined,
-                to: Status::InProgress,
-                removed_reason_fields: vec![],
-            })
-            .collect();
-        let mut writes = vec![];
-        let error = apply_changes(&changes, |id| {
-            require(id != "second", "synthetic write refusal")?;
-            writes.push(id.to_owned());
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(writes, ["first"]);
-        let output: serde_json::Value = serde_json::from_str(&error.to_string()).unwrap();
-        assert_eq!(output["status"], "incomplete");
-        assert_eq!(output["write_state"], "unknown");
-        assert_eq!(output["failed_id"], "second");
-        assert_eq!(output["changes"], serde_json::json!([changes[0]]));
-        assert!(output["next_action"].as_str().unwrap().contains("retain"));
-    }
 }

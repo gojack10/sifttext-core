@@ -205,7 +205,7 @@ pub fn retire_legacy_facts(repo: &Path) {
 }
 
 /// Retire stale registrations belonging to this independent knowledge home.
-pub fn retire_repository_worktrees(home: &Path) -> Result<()> {
+pub(crate) fn retire_repository_worktrees(home: &Path) -> Result<()> {
     let home = fs::canonicalize(home)?;
     let common = home.join(".git");
     crate::real_dir(&common)?;

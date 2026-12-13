@@ -22,17 +22,6 @@ pub(crate) fn authored_path(p: &Path) -> bool {
                     .iter()
                     .any(|n| parts[2].as_os_str() == *n)))
 }
-pub(crate) fn logical(store: &Store) -> BTreeMap<PathBuf, Entry> {
-    logical_inventory(&store.inventory)
-}
-fn logical_inventory(inventory: &BTreeMap<PathBuf, Entry>) -> BTreeMap<PathBuf, Entry> {
-    inventory
-        .iter()
-        .filter(|(p, _)| authored_path(p))
-        .map(|(p, e)| (p.clone(), e.clone()))
-        .collect()
-}
-
 pub(crate) type Metadata = BTreeMap<String, BTreeMap<String, String>>;
 
 /// One Markdown grammar and intrinsic identity boundary for filesystem and Git.
@@ -63,16 +52,12 @@ pub(crate) fn from_inventory_mode(
     path: PathBuf,
     inventory: BTreeMap<PathBuf, Entry>,
     dirs: BTreeMap<String, PathBuf>,
-    sparse: bool,
     compact: bool,
 ) -> Result<(Store, Metadata)> {
     let empty = |e: &Entry| e.file_identity().is_some_and(|(len, _)| len == 0);
-    let mut nonblank = BTreeSet::new();
     let mut members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut roots = Vec::new();
     for (p, e) in &inventory {
-        #[cfg(test)]
-        count(|c| c.relationship_entries += 1);
         // Markers and real directories are structural inputs, not arbitrary assets.
         let parts: Vec<_> = p.components().collect();
         if p == Path::new("nodes/.keep") {
@@ -178,14 +163,12 @@ pub(crate) fn from_inventory_mode(
                 Some(&child),
                 "src/lib.rs:safe_link",
             )?;
-            if !sparse {
-                structural_context(
-                    crate::safe_link(&path.join(p), &expected, destination),
-                    parent,
-                    Some(&child),
-                    "src/lib.rs:safe_link",
-                )?;
-            }
+            structural_context(
+                crate::safe_link(&path.join(p), &expected, destination),
+                parent,
+                Some(&child),
+                "src/lib.rs:safe_link",
+            )?;
         }
     }
     let mut nodes = BTreeMap::new();
@@ -212,7 +195,6 @@ pub(crate) fn from_inventory_mode(
         let parsed = node_markdown(&node_bytes, id)?;
         let mut authored = parsed.authored;
         if compact {
-            if !authored.content.trim().is_empty() { nonblank.insert(id.clone()); }
             authored.content = String::new();
         }
         let position = parsed.fields.get("position").map(|raw| serde_json::from_str::<u64>(raw)).transpose()?;
@@ -243,7 +225,6 @@ pub(crate) fn from_inventory_mode(
             children,
             roots,
             inventory,
-            compact_bodies: compact.then_some(nonblank),
         },
         metadata,
     ))
@@ -352,18 +333,7 @@ pub(crate) fn residues(path: &Path) -> Result<Residues> {
 }
 
 type Identity = (u64, u64, i64, i64);
-#[cfg(test)]
-thread_local! {
-    pub(crate) static IDENTITY_SPAWN_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
 fn identities(path: &Path, residues: &Residues) -> Result<BTreeMap<PathBuf, Identity>> {
-    identities_with_workers(path, residues, 4)
-}
-pub(crate) fn identities_with_workers(
-    path: &Path,
-    residues: &Residues,
-    workers: usize,
-) -> Result<BTreeMap<PathBuf, Identity>> {
     let mut out = BTreeMap::new();
     for dir in [path.to_path_buf(), path.join("nodes"), path.join("trees")] {
         let relative = dir.strip_prefix(path).unwrap_or(Path::new("."));
@@ -401,18 +371,13 @@ pub(crate) fn identities_with_workers(
             return source_error::context(Err(error.into()), Path::new("nodes/.keep"), None);
         }
     }
-    if paths.len() >= 64 && workers > 1 {
+    if paths.len() >= 64 {
         // Each complete physical sweep still settles before byte work starts or
         // its result is accepted. Only disjoint node subtrees run concurrently.
         let (startup, batches) = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut startup = Ok(());
-            for chunk in paths.chunks(paths.len().div_ceil(workers)) {
-                #[cfg(test)]
-                if IDENTITY_SPAWN_FAILURE.with(|failure| failure.get() == Some(handles.len())) {
-                    startup = Err(std::io::Error::other("injected identity spawn failure"));
-                    break;
-                }
+            for chunk in paths.chunks(paths.len().div_ceil(4)) {
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut batch = BTreeMap::new();
                     node_identities(chunk, owners, &mut batch)
@@ -493,24 +458,25 @@ fn node_identities(
 pub(crate) struct Capture {
     pub store: Store,
     pub metadata: Metadata,
-    pub base: Option<Store>,
     physical: BTreeMap<PathBuf, Identity>,
-    base_physical: Option<BTreeMap<PathBuf, Identity>>,
     residues: Residues,
-    base_residues: Residues,
 }
 impl Capture {
-    pub fn read(path: &Path, base: Option<&Path>) -> Result<Self> {
-        let capture = Self::capture(path, base, false)?;
-        capture.unchanged()?;
-        Ok(capture)
-    }
-
     /// Candidate validation executes unchanged_all after its policy/field checks.
     /// Keep the initial identity/ABA guard, but defer its duplicate byte inventory
     /// to that mandatory final barrier. No other consumer may accept this alone.
     pub(crate) fn read_for_validation(path: &Path) -> Result<Self> {
-        let capture = Self::capture(path, None, true)?;
+        source_error::context(crate::real_dir(path), Path::new("."), None)?;
+        let path = fs::canonicalize(path)?;
+        let residues = residues(&path)?;
+        let physical = identities(&path, &residues)?;
+        let (store, metadata) = Store::capture_classified_mode(&path, &residues, true)?;
+        let capture = Self {
+            store,
+            metadata,
+            physical,
+            residues,
+        };
         capture.residues.unchanged()?;
         require(
             identities(&capture.store.path, &capture.residues)? == capture.physical,
@@ -519,72 +485,14 @@ impl Capture {
         Ok(capture)
     }
 
-    fn capture(path: &Path, base: Option<&Path>, compact: bool) -> Result<Self> {
-        source_error::context(crate::real_dir(path), Path::new("."), None)?;
-        if let Some(base) = base {
-            crate::real_dir(base)?;
-        }
-        let path = fs::canonicalize(path)?;
-        let base_path = base.map(fs::canonicalize).transpose()?;
-        require(
-            !base_path
-                .as_ref()
-                .is_some_and(|b| path.starts_with(b) || b.starts_with(&path)),
-            "working view and immutable base must be disjoint",
-        )?;
-        let residues = residues(&path)?;
-        let base_residues = base_path
-            .as_deref()
-            .map(self::residues)
-            .transpose()?
-            .unwrap_or_default();
-        let physical = identities(&path, &residues)?;
-        let base_physical = base_path
-            .as_deref()
-            .map(|p| identities(p, &base_residues))
-            .transpose()?;
-        let base = base_path
-            .as_deref()
-            .map(|p| Store::capture_classified_mode(p, None, &base_residues, compact).map(|s| s.0))
-            .transpose()?;
-        let (store, metadata) = Store::capture_classified_mode(&path, base.as_ref(), &residues, compact)?;
-        Ok(Self {
-            store,
-            metadata,
-            base,
-            physical,
-            base_physical,
-            residues,
-            base_residues,
-        })
-    }
-    fn current(&self) -> Result<BTreeMap<PathBuf, Entry>> {
+    pub fn unchanged_all(&self) -> Result<()> {
         self.residues.unchanged()?;
-        self.base_residues.unchanged()?;
         require(
             identities(&self.store.path, &self.residues)? == self.physical,
             "changed source identity",
         )?;
-        let base = if let Some(base) = &self.base {
-            require(
-                Some(identities(&base.path, &self.base_residues)?) == self.base_physical,
-                "changed base identity",
-            )?;
-            let (now, _) = Store::inventory_classified_mode(&base.path, None, &self.base_residues, true)?;
-            require(
-                logical_inventory(&now) == logical(base),
-                "changed base bytes",
-            )?;
-            Some(now)
-        } else {
-            None
-        };
         let (now, _) = Store::inventory_classified_mode(
             &self.store.path,
-            self.base
-                .as_ref()
-                .zip(base.as_ref())
-                .map(|(b, files)| (b.path.as_path(), files)),
             &self.residues,
             true,
         )?;
@@ -592,84 +500,10 @@ impl Capture {
             identities(&self.store.path, &self.residues)? == self.physical,
             "changed source identity",
         )?;
-        if let Some(base) = &self.base {
-            require(
-                Some(identities(&base.path, &self.base_residues)?) == self.base_physical,
-                "changed base identity",
-            )?;
-        }
         self.residues.unchanged()?;
-        self.base_residues.unchanged()?;
-        Ok(now)
-    }
-    pub fn unchanged(&self) -> Result<()> {
         require(
-            logical_inventory(&self.current()?) == logical(&self.store),
-            "changed authored bytes",
-        )
-    }
-    // Status and neighborhoods historically protect unrelated inventoried assets too.
-    pub fn unchanged_all(&self) -> Result<()> {
-        require(
-            self.current()? == self.store.inventory,
+            now == self.store.inventory,
             "changed store bytes",
         )
     }
-
-}
-
-/// Ephemeral reverse lookups preserve source UUID/reference order, not a second
-/// authored hierarchy. Construct only after the graph policy has accepted it.
-pub(crate) struct Relationships<'a> {
-    pub parents: BTreeMap<&'a str, &'a str>,
-    pub incoming: BTreeMap<&'a str, Vec<(&'a str, &'a str)>>,
-}
-impl<'a> Relationships<'a> {
-    pub fn new(store: &'a Store) -> Self {
-        let mut parents = BTreeMap::new();
-        let mut incoming: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-        for (id, children) in &store.children {
-            for child in children {
-                parents.insert(child.as_str(), id.as_str());
-            }
-        }
-        for (id, node) in &store.nodes {
-            for r in &node.see_also {
-                incoming.entry(&r.target).or_default().push((id, &r.reason));
-            }
-        }
-        Self { parents, incoming }
-    }
-}
-
-#[cfg(test)]
-#[derive(Default, Debug, PartialEq, Eq)]
-pub(crate) struct Work {
-    pub inventories: usize,
-    pub parses: usize,
-    pub relationship_entries: usize,
-}
-#[cfg(test)]
-thread_local! {
-    static WORK: std::cell::RefCell<Work> = std::cell::RefCell::new(Work::default());
-    static AFTER_INVENTORY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-#[cfg(test)]
-pub(crate) fn on_inventory(f: impl FnOnce() + 'static) {
-    AFTER_INVENTORY.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-#[cfg(test)]
-pub(crate) fn after_inventory() {
-    let hook = AFTER_INVENTORY.with(|h| h.borrow_mut().take());
-    if let Some(h) = hook {
-        h();
-    }
-}
-#[cfg(test)]
-pub(crate) fn count(f: impl FnOnce(&mut Work)) {
-    WORK.with(|w| f(&mut w.borrow_mut()));
-}
-#[cfg(test)]
-pub(crate) fn take_work() -> Work {
-    WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }

@@ -18,14 +18,14 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    pub trees: Vec<Selection>,
+    pub(crate) trees: Vec<Selection>,
     #[serde(default)]
-    pub proposal: Option<proposal::Proposal>,
+    pub(crate) proposal: Option<proposal::Proposal>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Selection {
+pub(crate) struct Selection {
     #[serde(alias = "root")]
     pub start: String,
     #[serde(default = "default_depth")]
@@ -43,7 +43,7 @@ pub struct Selection {
 }
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Ascend {
+pub(crate) enum Ascend {
     #[default]
     Compact,
     Full,
@@ -51,7 +51,7 @@ pub enum Ascend {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Branch {
+pub(crate) struct Branch {
     pub node: String,
     pub depth: usize,
 }
