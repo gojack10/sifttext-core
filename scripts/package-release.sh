@@ -21,10 +21,22 @@ for name in Cargo.toml Cargo.lock build.rs README.md AGENTS.md .gitignore rust-t
   [ ! -e "$name" ] || cp -R "$name" "$STAGE/package/$name"
 done
 mkdir "$STAGE/package/build"
-for name in graph-policy graph-policy.sha256 candidate.sha256; do cp "build/$name" "$STAGE/package/build/$name"; done
-# Released updaters check these retired helpers' hashes with their linked Policy
-# after starting the incoming runtime. They never execute them. Keep that archive
-# protocol readable without restoring a helper or a current build requirement.
+for name in graph-policy graph-policy.sha256; do cp "build/$name" "$STAGE/package/build/$name"; done
+# Released updaters check candidate.sha256 and the retired helpers' hashes with
+# their linked Policy after starting the incoming runtime. Current runtimes do
+# not read or execute them. Generate them from the staged package so already-
+# installed older updaters can still update cleanly.
+(
+  cd "$STAGE/package"
+  {
+    for file in Cargo.toml Cargo.lock README.md .gitignore rust-toolchain.toml; do
+      [ ! -f "$file" ] || printf '%s\n' "$file"
+    done
+    for dir in src laws scripts docs; do
+      if [ -d "$dir" ]; then find "$dir" -type f | LC_ALL=C sort; fi
+    done
+  } | while IFS= read -r file; do shasum -a 256 "$file"; done > build/candidate.sha256
+)
 printf '%s\n' 'Retired graph-transition helper. Retained only for released updater stamp checks.' > "$STAGE/package/build/graph-transition"
 (cd "$STAGE/package" && shasum -a 256 build/graph-transition > build/graph-transition.sha256)
 printf '%s\n' 'Retired order-migration helper. Retained only for released updater stamp checks.' > "$STAGE/package/build/order-migration"

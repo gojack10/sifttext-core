@@ -24,9 +24,3 @@ case "${1:-}" in
   --release) cargo build --locked --release --bin sifttext ;;
   *) echo 'usage: sh scripts/build.sh [--release]' >&2; exit 1 ;;
 esac
-{ printf '%s\n' Cargo.toml Cargo.lock README.md .gitignore rust-toolchain.toml;
-  for dir in src laws scripts; do
-    if [ -d "$dir" ]; then find "$dir" -type f | LC_ALL=C sort; fi
-  done
-} |
-  while IFS= read -r file; do shasum -a 256 "$file"; done > build/candidate.sha256

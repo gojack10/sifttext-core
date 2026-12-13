@@ -610,7 +610,6 @@ pub fn sync_publication(
     workspace: &SyncAccess,
 ) -> Value {
     let read = || -> Result<Value> {
-        policy.verify_stamp()?;
         let tree = crate::local::reader_git(repo, &["rev-parse", "--verify", "--end-of-options", &format!("{candidate}^{{tree}}")])?;
         // This is advisory only. Exact tree identity lets own-account sync
         // carry the original review outcome without paying to review it again.

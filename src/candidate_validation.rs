@@ -152,18 +152,9 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
         };
     }
     if stage == "policy_identity" {
-        let text = error.to_string();
-        if text.starts_with(crate::CANDIDATE_CHANGED_PREFIX) {
-            return "identity_changed";
-        }
-        return match text.as_str() {
-            "candidate file set changed; rebuild and recheck"
-            | "validated capture policy changed" => "identity_changed",
-            "empty build stamp"
-            | "incorrect executable stamp"
-            | "malformed build stamp"
-            | "unsafe build stamp path"
-            | "duplicate build stamp entry" => "invalid_configuration",
+        return match error.to_string().as_str() {
+            "validated capture policy changed" => "identity_changed",
+            "empty build stamp" => "invalid_configuration",
             _ => "unknown",
         };
     }
@@ -207,11 +198,7 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
         }
         // These exact identities originate in the checked native helper path,
         // not its stderr/output. A malformed helper cannot supply a category.
-        let text = error.to_string();
-        if text.starts_with(crate::CANDIDATE_CHANGED_PREFIX) {
-            return "identity_changed";
-        }
-        return match text.as_str() {
+        return match error.to_string().as_str() {
             "checked graph rejected or malformed verdict" => "invalid_candidate",
             "policy process timed out" => "timeout",
             "policy process exited nonzero" => "helper_nonzero",
@@ -222,8 +209,7 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
             | "wire exceeds slice limit"
             | "transition wire exceeds slice limit"
             | "wire exceeds frozen backend input limit" => "resource_exhausted",
-            "candidate file set changed; rebuild and recheck"
-            | "transition policy identity changed"
+            "transition policy identity changed"
             | "transition executable changed" => "identity_changed",
             _ => "unknown",
         };
@@ -749,7 +735,6 @@ fn check(
     }
     drop(states);
     drop(transitions);
-    report.observe("policy_identity", policy.verify_stamp())?;
     let policy_identity = report.observe("policy_identity", policy_identity)?;
     report.observe(
         "policy_identity",
@@ -913,7 +898,6 @@ fn check_git(
             if report.rows.len() == start { report.reject(None, "status_transition_or_reason", STATUS_RULE, None); }
         }
     }
-    report.observe("policy_identity", policy.verify_stamp())?;
     let final_identity = report.observe("policy_identity", policy.validation_identity())?;
     report.observe("policy_identity", require(final_identity == identity, "validated capture policy changed"))?;
     // Caller still binds the exact tree and performs the conditional Git advance.

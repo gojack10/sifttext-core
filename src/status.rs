@@ -751,7 +751,6 @@ pub fn normalize_with_preflight(
     explicit: &BTreeSet<String>,
     preflight: impl FnOnce(&Acceptance) -> Result<()>,
 ) -> Result<Acceptance> {
-    policy.verify_stamp()?;
     let sparse = |path: &Path| -> Result<bool> {
         Ok(fs::symlink_metadata(path.join(".git")).is_ok() && crate::local::sparse_checkout(path)?)
     };
@@ -828,7 +827,6 @@ pub fn normalize_with_preflight(
     }
     before.unchanged()?;
     candidate.unchanged()?;
-    policy.verify_stamp()?;
     apply_changes(&receipt.changes, |id| {
         candidate.owner_unchanged(id)?;
         let destination = candidate.path.join(node_path(id));
@@ -848,8 +846,7 @@ pub fn normalize_with_preflight(
     })?;
     let verify = || -> Result<()> {
         if before.path != candidate.path { before.unchanged()?; }
-        candidate.unchanged()?;
-        policy.verify_stamp()
+        candidate.unchanged()
     };
     verify().map_err(|cause| {
         if receipt.changes.is_empty() { cause }
@@ -962,7 +959,6 @@ fn normalize_sparse(
     }
     before.unchanged(policy, &before_path)?;
     candidate.unchanged(policy, &after_path)?;
-    policy.verify_stamp()?;
     apply_changes(&receipt.changes, |id| {
         let destination = after_path.join(node_path(id));
         let (file, fingerprint, owner) = staged.remove(id).ok_or("missing staged status patch")?;
@@ -978,8 +974,7 @@ fn normalize_sparse(
         if before_path != after_path { before.unchanged(policy, &before_path)?; }
         let actual = IndexedStatuses::read(policy, &after_path)?;
         require(actual.hashes == candidate.hashes && actual.children == candidate.children,
-            "logical source changed during sparse normalization")?;
-        policy.verify_stamp()
+            "logical source changed during sparse normalization")
     };
     verify().map_err(|cause| if receipt.changes.is_empty() { cause } else {
         Box::new(Incomplete { changes: receipt.changes.clone(), failed_id: None, cause }) as Box<dyn std::error::Error>

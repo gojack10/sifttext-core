@@ -252,7 +252,6 @@ pub(crate) struct GitReader {
 }
 impl GitReader {
     pub(crate) fn new(policy: &Policy, repo: &Path) -> Result<Self> {
-        policy.verify_stamp()?;
         let repo = std::fs::canonicalize(repo)?;
         let identity = policy.validation_identity()?;
         Ok(Self {

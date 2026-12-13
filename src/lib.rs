@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -775,44 +775,37 @@ pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn candidate_files(project: &Path) -> Result<BTreeSet<String>> {
-    fn walk(project: &Path, dir: &Path, files: &mut BTreeSet<String>) -> Result<()> {
-        for path in entries(dir)? {
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.is_dir() {
-                walk(project, &path, files)?;
-            } else {
-                require(meta.is_file(), "unsafe candidate source entry")?;
-                files.insert(
-                    path.strip_prefix(project)?
-                        .to_str()
-                        .ok_or("non-UTF-8 candidate path")?
-                        .to_owned(),
-                );
-            }
-        }
-        Ok(())
-    }
-    let mut files: BTreeSet<String> = ["Cargo.toml", "Cargo.lock", "README.md", ".gitignore"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if project.join("rust-toolchain.toml").exists() {
-        files.insert("rust-toolchain.toml".to_owned());
-    }
-    for dir in ["src", "laws", "scripts", "docs"] {
-        let path = project.join(dir);
-        if path.exists() {
-            real_dir(&path)?;
-            walk(project, &path, &mut files)?;
-        }
-    }
-    Ok(files)
+fn require_helper(path: &Path, name: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot read {name} helper; run sh scripts/build.sh"),
+        )
+    })?;
+    require(
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        "invalid or non-executable policy helper; run sh scripts/build.sh",
+    )
 }
 
-/// Fixed prefix of the native build-stamp guard. Its message names the changed
-/// path, so refusal classification matches this prefix instead of a full sentence.
-pub(crate) const CANDIDATE_CHANGED_PREFIX: &str = "checked candidate changed: ";
+fn validation_code_identity() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        sha256(
+            concat!(
+                "sifttext-validation/1;",
+                include_str!("lib.rs"),
+                include_str!("candidate_validation.rs"),
+                include_str!("status.rs"),
+                include_str!("git_snapshot.rs"),
+                include_str!("../laws/successor/validation/Shape.bend"),
+                include_str!("../Cargo.lock"),
+            )
+            .as_bytes(),
+        )
+    })
+}
 
 pub struct Policy {
     executable: PathBuf,
@@ -826,83 +819,34 @@ pub(crate) struct GraphEvaluation {
 }
 impl Policy {
     pub fn checked(project: &Path) -> Result<Self> {
-        let policy = Self {
-            executable: project.join("build/graph-policy"),
+        let executable = project.join("build/graph-policy");
+        require_helper(&executable, "build/graph-policy")?;
+        Ok(Self {
+            executable,
             project: project.to_path_buf(),
-        };
-        policy.verify_stamp()?;
-        Ok(policy)
+        })
     }
 
-    fn verify_stamp(&self) -> Result<()> {
-        let project = &self.project;
-        for manifest in ["build/candidate.sha256", "build/graph-policy.sha256"] {
-            let contents = fs::read_to_string(project.join(manifest)).map_err(|error| {
-                // Keep the OS error kind so an absent stamp is not reported as unknown.
-                std::io::Error::new(
-                    error.kind(),
-                    format!("cannot read build stamp {manifest}; run sh scripts/build.sh"),
-                )
-            })?;
-            require(!contents.trim().is_empty(), "empty build stamp")?;
-            if manifest.ends_with("sha256") && manifest != "build/candidate.sha256" {
-                let expected_path = manifest.trim_end_matches(".sha256");
-                require(
-                    contents.lines().count() == 1
-                        && contents
-                            .lines()
-                            .next()
-                            .is_some_and(|l| l.ends_with(&format!("  {expected_path}"))),
-                    "incorrect executable stamp",
-                )?;
+    fn graph_policy_identity(&self) -> Result<Vec<u8>> {
+        let stamp = self.project.join("build/graph-policy.sha256");
+        match crate::read_regular(&stamp) {
+            Ok(bytes) => {
+                require(!bytes.is_empty(), "empty build stamp")?;
+                Ok(bytes)
             }
-            let mut stamped = BTreeSet::new();
-            for line in contents.lines() {
-                let (expected, file) = line.split_once("  ").ok_or("malformed build stamp")?;
-                require(
-                    !Path::new(file).is_absolute() && !file.split('/').any(|c| c == ".."),
-                    "unsafe build stamp path",
-                )?;
-                require(
-                    stamped.insert(file.to_owned()),
-                    "duplicate build stamp entry",
-                )?;
-                let digest = (|| -> std::io::Result<String> {
-                    let mut input = fs::File::open(project.join(file))?;
-                    let mut hash = Sha256::new();
-                    let mut buffer = [0u8; 32 * 1024];
-                    loop {
-                        let count = input.read(&mut buffer)?;
-                        if count == 0 { break; }
-                        hash.update(&buffer[..count]);
-                    }
-                    Ok(format!("{:x}", hash.finalize()))
-                })().map_err(|error| {
-                    // Keep the OS error kind so refusal classification stays truthful.
-                    std::io::Error::new(
-                        error.kind(),
-                        format!("cannot read stamped path {file}; run sh scripts/build.sh"),
-                    )
-                })?;
-                if digest != expected {
-                    return Err(format!(
-                        "{CANDIDATE_CHANGED_PREFIX}{file}; rebuild and recheck with sh scripts/build.sh"
-                    ).into());
-                }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(sha256(&crate::read_regular(&self.executable)?).into_bytes())
             }
-            if manifest == "build/candidate.sha256" {
-                require(
-                    stamped == candidate_files(project)?,
-                    "candidate file set changed; rebuild and recheck",
-                )?;
-            }
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
-    /// Same-invocation validator identity, including the native graph executable
-    /// stamp and canonical policy home, not only a replaceable source manifest.
-    /// This only pins identity; native callers still verify the checked stamps.
+    /// Validator identity combining the policy home, compiled validation code,
+    /// and the Bend graph-policy helper digest.
     pub(crate) fn validation_identity(&self) -> Result<String> {
         let mut bytes = Vec::new();
         for value in [
@@ -910,8 +854,8 @@ impl Policy {
                 .as_os_str()
                 .as_encoded_bytes()
                 .to_vec(),
-            crate::read_regular(&self.project.join("build/candidate.sha256"))?,
-            crate::read_regular(&self.project.join("build/graph-policy.sha256"))?,
+            validation_code_identity().as_bytes().to_vec(),
+            self.graph_policy_identity()?,
         ] {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
             bytes.extend(value);
@@ -920,7 +864,7 @@ impl Policy {
     }
 
     fn call(&self, graph: &Graph) -> Result<String> {
-        self.verify_stamp()?;
+        require_helper(&self.executable, "build/graph-policy")?;
         let count = graph_word_count(graph)?
             .checked_add(4)
             .ok_or("graph size overflow")?;
@@ -960,16 +904,14 @@ impl Policy {
         delta: Option<(&git_snapshot::GitView, &git_snapshot::GitView)>,
     ) -> Result<GraphEvaluation> {
         let started = Instant::now();
-        // A marker never bypasses the checked source/executable stamp guard.
-        self.verify_stamp()?;
         if let Some(expected) = expected_identity {
             require(self.validation_identity()? == expected, "validated capture policy changed")?;
         }
         // Graph truth depends on this predicate and proved normalization, not
         // unrelated documentation, SQL rendering, or the runtime's install path.
         let predicate = sha256(&[
-            fs::read(self.project.join("build/graph-policy.sha256"))?,
-            fs::read(self.project.join("laws/successor/validation/Shape.bend"))?,
+            self.graph_policy_identity()?,
+            include_bytes!("../laws/successor/validation/Shape.bend").to_vec(),
         ].concat());
         let key = graph_validation_key(graph, &predicate);
         let directory = graph_cache_dir(cache_root).ok();
@@ -1010,7 +952,7 @@ impl Policy {
             let verdict = if let Some(wire) = delta_words {
                 mode = "delta_law";
                 reason = "native same-law base success and complete semantic placement frontier";
-                self.verify_stamp()?;
+                require_helper(&self.executable, "build/graph-policy")?;
                 invoke_bounded_with_deadline(&self.executable, wire.as_bytes(),
                     "STGD1 PRESERVED\n".len(), policy_deadline(graph)?)
             } else { self.call(graph) };

@@ -1003,7 +1003,6 @@ fn execute(
     let final_view = if !patches.is_empty() {
         // Build from exact patches in a private index: never scoop up unrelated
         // staged edits or let a concurrent body write change the checked tree.
-        policy.verify_stamp()?;
         let blobs = apply_git_normalization(&mut reader, &candidate_view, view, &normalized, &patches)?;
         drop(normalized);
         drop(patches);
@@ -1253,11 +1252,6 @@ fn execute(
         accepted(&repo, &q.accepted_ref)? == main,
         "accepted ref changed",
     )?;
-    // Reuse the successful exact-candidate gate in this invocation. Keep final
-    // source/policy barriers, not another graph/outline
-    // recomputation over the same input or a caller-forgeable receipt.
-    r.check = "candidate_recheck_rejected";
-    policy.verify_stamp()?;
     r.check = "artifact_owner_removed";
     protect_artifact_owners(&repo, &sha)?;
     // Git's conditional update is the serialization point; never retry a lost race.
@@ -1278,7 +1272,6 @@ fn execute(
     // Acceptance is over immutable Git input, not post-publication cleanliness.
     // Editing drafts are disposable; retained observer views are checked once
     // by WorkingView::retain below.
-    policy.verify_stamp()?;
     r.view = Some(if in_draft {
         view.clone()
     } else {

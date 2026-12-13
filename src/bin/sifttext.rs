@@ -941,9 +941,7 @@ fn render_publication_receipt(receipt: &impl serde::Serialize) -> Result<String>
 }
 
 fn checked_policy(runtime: &Path) -> Result<Policy> {
-    let policy = Policy::checked(runtime)?;
-    sifttext_file_graph::native_kb::verify_assets(runtime)?;
-    Ok(policy)
+    Policy::checked(runtime)
 }
 
 fn print_large_return(output: &str, force: bool) -> Result<()> {
