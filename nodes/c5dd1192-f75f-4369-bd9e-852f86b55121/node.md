@@ -110,7 +110,7 @@ Read the available tools' descriptions. The synced workspace uses this catalog:
 | `workspace_prepare` | Optionally prepare the workspace without running a command. |
 | `workspace_prepare_continue` | Continue a failed preparation after its original state has been inspected and corrected. |
 | `workspace_status` | Read operation status. |
-| `workspace_result` | Wait briefly for the original result, stage progress and delivery state. |
+| `workspace_result` | Wait for a running operation's original result, stage progress and delivery state. |
 | `workspace_finish` | Resume delivery of a retained Bash result. |
 | `bash` | Prepare automatically and run one command, returning its retained output or a pending operation. |
 | `save_cloud_chat` | Queue a cloud ChatGPT Work thread ID (`$CODEX_THREAD_ID`) for the user's Mac sync worker to fetch, upload, and run through the hosted Drafter. |
@@ -130,7 +130,7 @@ Supply the `request_id` required by the current Bash tool schema.
 
 Keep that request ID with the returned operation ID so status and result calls can recover the command's original outcome.
 
-Bash and `workspace_result` wait up to five seconds by default. When the current tool schema offers `wait_ms`, use `0..10000` to choose a shorter or longer bounded wait. Changing the wait does not start another command or extend its execution deadline.
+Bash and `workspace_result` wait server-side for the command to finish before returning its output, or return the pending operation if it runs past the server wait limit. Waiting does not start another command or extend its execution deadline.
 
 If the operation is still running, retain its ID and call `workspace_result` for that same operation until it finishes. A pending response is not success. Its progress message and stage elapsed time describe actual work separately from command stdout and final completion. These returned fields do not establish whether a client displays live progress notifications.
 
