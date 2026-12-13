@@ -336,11 +336,7 @@ fn ignored_entry(root: &Path, path: &Path, durable_home: bool) -> Result<()> {
             // and holds its lock through publication and finishing.
             || (durable_home && (path == Path::new(".sifttext/trial/chat-upload.json")
                 || matches!(parts.as_slice(), [".sifttext", "trial", "chats", _])))
-            || (durable_home && [
-                ".sifttext/config.json",
-                ".sifttext/format-migration.json",
-                ".sifttext/format-migration.lock",
-            ].iter().any(|state| path == Path::new(state)))
+            || (durable_home && path == Path::new(".sifttext/config.json"))
             || [
                 ".sifttext/index.sqlite",
                 ".sifttext/index.sqlite-journal",
@@ -690,12 +686,8 @@ fn submit_inner(
     receipt.failure_operation = result.as_ref().err()
         .and_then(|error| failure_operation(error.as_ref()));
     if let Err(error) = &result {
-        if receipt.check == "migration_size_repair" {
-            eprintln!("{error}");
-        } else {
-            eprintln!("submission {}: {}", receipt.check,
-                error.to_string().chars().take(4096).collect::<String>());
-        }
+        eprintln!("submission {}: {}", receipt.check,
+            error.to_string().chars().take(4096).collect::<String>());
     }
     if result.is_err() && receipt.published {
         receipt.status = "unavailable";
@@ -869,8 +861,6 @@ fn execute(
     require(reader.repo == repo && reader.policy_identity == policy.validation_identity()?,
         "prepared Git reader does not match publication")?;
     let before = reader.view(&main)?;
-    let exact_before = reader.imported_baseline.as_ref()
-        .is_none_or(|(original, _)| original != &main);
     // The lifecycle refreshes the real home's existing derived state after
     // acceptance. Do not hydrate donors or build a second full temporary index.
     let candidate = if in_draft {
@@ -892,13 +882,6 @@ fn execute(
     let already = run(&repo, &["merge-base", "--is-ancestor", submitted, &main])?
         .status
         .success();
-    // Attribute repair to the original contribution, before merge and automatic
-    // status propagation. Accepted retries finish custody without new repair work.
-    let retired = if !already && let (Some(base), Some(commit), Some(draft)) =
-        (q.base.as_deref(), q.commit.as_deref(), q.draft.as_deref()) {
-        r.check = "migration_size_repair";
-        crate::migration_size::submission(&mut reader, &repo, draft, base, commit, &main, received)?
-    } else { BTreeSet::new() };
     let mut sha = if in_draft {
         if already {
             main.clone()
@@ -1015,21 +998,8 @@ fn execute(
     let candidate_view = reader.view(&sha)?;
     require(Some(&candidate_view.tree) == r.tree.as_ref(), "candidate tree identity changed")?;
     r.check = "candidate_normalization_rejected";
-    let (mut normalized, mut patches) = crate::status::normalize_git(&mut reader, &before, &candidate_view, &q.explicit)?;
+    let (normalized, patches) = crate::status::normalize_git(&mut reader, &before, &candidate_view, &q.explicit)?;
     normalized.report_reopenings();
-    for id in retired.iter().filter(|id| candidate_view.nodes.contains_key(*id)) {
-        let bytes = match patches.get(id) { Some(bytes) => bytes.clone(), None => reader.bytes(&candidate_view, id)? };
-        let text = crate::migration_size::without_record(std::str::from_utf8(&bytes)?);
-        require(text.len() <= crate::LIMIT, "oversized repaired node after normalization")?;
-        patches.insert(id.clone(), text.into_bytes());
-        if !normalized.normalized_ids.contains(id) {
-            normalized.normalized_ids.push(id.clone());
-            let state = &candidate_view.nodes[id].state;
-            normalized.changes.push(crate::status::Change {
-                id: id.clone(), from: state.status, to: state.status, removed_reason_fields: vec![],
-            });
-        }
-    }
     let final_view = if !patches.is_empty() {
         // Build from exact patches in a private index: never scoop up unrelated
         // staged edits or let a concurrent body write change the checked tree.
@@ -1108,12 +1078,8 @@ fn execute(
     };
     require(Some(&final_view.tree) == r.tree.as_ref(), "final candidate tree identity changed")?;
     r.check = "candidate_validation_rejected";
-    // Bind the actual accepted-before and final normalized candidate. The
-    // imported ordering alias cannot qualify as the raw accepted-before tree.
     let ceiling = ceiling::AcceptedCeiling::open(&common, &reader.policy_identity);
-    let validation = if !exact_before {
-        gate::GitValidation::ImportedBase
-    } else if received && q.base.as_ref() == Some(&main) && q.commit.as_ref() == Some(&sha) {
+    let validation = if received && q.base.as_ref() == Some(&main) && q.commit.as_ref() == Some(&sha) {
         gate::GitValidation::ReceivedFastForward {
             reuse_ceiling: ceiling.as_ref().is_some_and(|memo| {
                 memo.matches(&main, &before.tree, &before.version)
@@ -1139,7 +1105,6 @@ fn execute(
     // validation and consent remain mandatory; findings become retained work.
     // Ordinary authored submissions (including guest-agent saves) remain gated.
     let replication = received || host_acceptance;
-    let existing_knowledge = replication || review.migration;
     if draft.is_some() || host_acceptance || common.join("sifttext-hosted-checks").try_exists()? {
         let records = common.join("sifttext-hosted-checks");
         if !records.try_exists()? { fs::create_dir(&records)?; }
@@ -1162,7 +1127,7 @@ fn execute(
                     serde_json::json!({"status":"not_required","reason":"accepted_replication"})
                 }
             } else {
-                crate::hosted_checks::publication(&mut reader, baseline, &final_view, review, existing_knowledge)
+                crate::hosted_checks::publication(&mut reader, baseline, &final_view, review, replication)
             };
             if replication { result["replication"] = serde_json::json!(true); }
             if result["status"] == "unchecked" && path.try_exists()? {
@@ -1192,7 +1157,7 @@ fn execute(
                 result["accepted_despite_findings"] = serde_json::json!(true);
             }
             let blocked = result["status"] == "unchecked" && result["waived"] != true
-                && !existing_knowledge && !review_only;
+                && !replication && !review_only;
             if blocked { result["blocked"] = serde_json::json!(true); }
             if result["prior_findings"] != true {
                 let mut file = tempfile::NamedTempFile::new_in(&records)?;

@@ -32,7 +32,6 @@ pub(crate) struct NodeFacts {
     pub(crate) blob: String,
     pub(crate) len: u64,
     pub(crate) field_errors: u8,
-    pub(crate) migration_size: bool,
 }
 pub(crate) struct GitView {
     pub(crate) version: String,
@@ -146,7 +145,7 @@ impl Batch {
     pub(crate) fn bytes(&mut self, oid: &str, len: u64) -> Result<Vec<u8>> {
         let result = (|| {
             require(
-                self.alive && valid_oid(oid) && len <= crate::migration_size::INPUT_LIMIT as u64,
+                self.alive && valid_oid(oid) && len <= crate::LIMIT as u64,
                 "invalid Git object request",
             )?;
             // Leaves and directory markers share the same immutable empty blob.
@@ -245,8 +244,6 @@ fn insert_entry(insert: &mut rusqlite::Statement<'_>, path: &str, kind: u8,
 pub(crate) struct GitReader {
     pub(crate) repo: PathBuf,
     pub(crate) policy_identity: String,
-    pub(crate) imported_baseline: Option<(String, String)>,
-    pub(crate) submitted_nodes: Option<std::collections::BTreeSet<String>>,
     batch: Option<Batch>,
     empty_blob: Option<String>,
     nodes: HashMap<String, Weak<NodeFacts>>,
@@ -260,8 +257,6 @@ impl GitReader {
         let identity = policy.validation_identity()?;
         Ok(Self {
             batch: None,
-            imported_baseline: None,
-            submitted_nodes: None,
             empty_blob: None,
             repo,
             policy_identity: identity,
@@ -280,7 +275,7 @@ impl GitReader {
     }
 
     fn object_bytes(&mut self, oid: &str, len: u64) -> Result<Vec<u8>> {
-        require(valid_oid(oid) && len <= crate::migration_size::INPUT_LIMIT as u64, "invalid Git object request")?;
+        require(valid_oid(oid) && len <= crate::LIMIT as u64, "invalid Git object request")?;
         if len == 0 && self.empty_blob.as_deref() == Some(oid) { return Ok(Vec::new()); }
         if self.batch.is_none() { self.batch = Some(Batch::new(&self.repo)?); }
         let bytes = self.batch.as_mut().ok_or("missing Git object reader")?.bytes(oid, len)?;
@@ -369,7 +364,7 @@ impl GitReader {
                     continue;
                 }
                 require(
-                    kind == 0 || len <= crate::migration_size::input_limit(&path) as u64,
+                    kind == 0 || len <= crate::LIMIT as u64,
                     "oversized authored Git blob",
                 )?;
                 visit(path.to_str().ok_or("non-UTF-8 Git path")?,kind,words[0],words[2],len)?;
@@ -385,9 +380,6 @@ impl GitReader {
     }
 
     pub(crate) fn view(&mut self, revision: &str) -> Result<Arc<GitView>> {
-        let imported = self.imported_baseline.as_ref()
-            .filter(|(original, _)| original == revision).map(|(_, imported)| imported.clone());
-        let revision = imported.as_deref().unwrap_or(revision);
         require(
             !revision.is_empty()
                 && !revision.starts_with('-')
@@ -644,7 +636,6 @@ impl GitReader {
                         .map(|reference| reference.target)
                         .collect(),
                     field_errors: intrinsic_fields(&parsed.fields),
-                    migration_size: parsed.fields.contains_key("migration_size"),
                     blob: entry.oid.clone(),
                     len: entry.len,
                 })

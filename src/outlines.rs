@@ -1,4 +1,4 @@
-//! Indexed outline reads and recognition of legacy generated files.
+//! Indexed outline reads.
 mod format;
 mod indexed;
 use crate::{Result, require};

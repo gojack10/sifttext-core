@@ -28,12 +28,11 @@ pub struct PublicationReview<'a> {
     pub(crate) work_packet: Option<&'a Path>,
     pub(crate) skip: bool,
     pub(crate) accept_despite_findings: bool,
-    pub(crate) migration: bool,
 }
 
 impl<'a> PublicationReview<'a> {
     pub fn new(work_packet: Option<&'a Path>, skip: bool, accept_despite_findings: bool) -> Self {
-        Self { work_packet, skip, accept_despite_findings, migration: false }
+        Self { work_packet, skip, accept_despite_findings }
     }
 }
 

@@ -1,5 +1,4 @@
 //! Shared inventory-to-graph boundary and race-aware source captures.
-//! Freshness reads the working view; generated-file ownership uses the retained cache.
 use crate::{
     Entry, Result, Store,
     candidate_validation::{structural_context, structural_guard},
@@ -230,110 +229,8 @@ pub(crate) fn from_inventory_mode(
     ))
 }
 
-/// Source-less owners verified against the retained generated-byte cache.
-#[derive(Default)]
-pub(crate) struct Residues {
-    owners: BTreeSet<String>,
-    cached: Option<(rusqlite::Connection, PathBuf)>,
-    physical: BTreeMap<PathBuf, Identity>,
-    head: String,
-}
-impl Residues {
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.owners.contains(id)
-    }
-    pub(crate) fn unchanged(&self) -> Result<()> {
-        if let Some((connection, root)) = &self.cached {
-            require(crate::local::reader_git(root, &["rev-parse", "HEAD"])? == self.head,
-                "changed residue Git source")?;
-            for owner in &self.owners {
-                crate::index::residue::verify(connection, root, owner)?;
-            }
-        }
-        for (p, expected) in &self.physical {
-            let m = fs::symlink_metadata(p)?;
-            require(
-                (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()) == *expected,
-                "changed residue identity",
-            )?;
-        }
-        Ok(())
-    }
-
-}
-
-pub(crate) fn residues(path: &Path) -> Result<Residues> {
-    for dir in [path.to_path_buf(), path.join("nodes"), path.join("trees")] {
-        let relative = dir.strip_prefix(path)?;
-        source_error::context(
-            crate::real_dir(&dir),
-            if relative.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                relative
-            },
-            None,
-        )?;
-    }
-    let mut result = Residues::default();
-    for dir in crate::node_entries(&path.join("nodes"))? {
-        source_error::context(
-            (|| -> Result<()> {
-                crate::real_dir(&dir)?;
-                if fs::symlink_metadata(dir.join("node.md"))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    let id = crate::name(&dir)?;
-                    require(
-                        crate::uuid(&id),
-                        "node directory is not a canonical full UUID",
-                    )?;
-                    let files = crate::entries(&dir)?;
-                    require(!files.is_empty(), "empty source-less node directory")?;
-                    for p in &files {
-                        let rel = p.strip_prefix(path)?;
-                        require(
-                            crate::outlines::derived(rel) || crate::token_metadata::derived(rel),
-                            "unknown source-less node resource",
-                        )?;
-                        let m = fs::symlink_metadata(p)?;
-                        require(m.is_file() && m.nlink() == 1, "unsafe residue resource")?;
-                        result
-                            .physical
-                            .insert(p.clone(), (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
-                    }
-                    let m = fs::symlink_metadata(&dir)?;
-                    result
-                        .physical
-                        .insert(dir.clone(), (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
-                    result.owners.insert(id);
-                }
-                Ok(())
-            })(),
-            dir.strip_prefix(path)?,
-            None,
-        )?;
-    }
-    if result.owners.is_empty() {
-        return Ok(result);
-    }
-    require(fs::canonicalize(crate::local::reader_git(path, &["rev-parse", "--show-toplevel"])?)? == path,
-        "residue store must be its Git root")?;
-    result.head = crate::local::reader_git(path, &["rev-parse", "HEAD"])?;
-    for id in &result.owners {
-        require(crate::local::reader_git(path, &["ls-tree", &result.head, "--", &format!("nodes/{id}")])?.is_empty(),
-            "residue owner still belongs to current Git source")?;
-    }
-    // Reuse exact recorded output bytes, not historical regeneration or the
-    // release builder's directory. Missing proof preserves every remaining file.
-    result.cached = Some(crate::index::cached(path).map_err(|error|
-        format!("preserved source-less nodes: ownership cache unavailable ({error}); restore authored files or recover the prior cache"))?);
-    result.unchanged()?;
-    Ok(result)
-}
-
 type Identity = (u64, u64, i64, i64);
-fn identities(path: &Path, residues: &Residues) -> Result<BTreeMap<PathBuf, Identity>> {
+fn identities(path: &Path) -> Result<BTreeMap<PathBuf, Identity>> {
     let mut out = BTreeMap::new();
     for dir in [path.to_path_buf(), path.join("nodes"), path.join("trees")] {
         let relative = dir.strip_prefix(path).unwrap_or(Path::new("."));
@@ -360,7 +257,6 @@ fn identities(path: &Path, residues: &Residues) -> Result<BTreeMap<PathBuf, Iden
         out.insert(dir, (m.dev(), m.ino(), times.0, times.1));
     }
     let paths = crate::node_entries(&path.join("nodes"))?;
-    let owners = &residues.owners;
     let marker = path.join("nodes/.keep");
     match fs::symlink_metadata(&marker) {
         Ok(m) => {
@@ -380,7 +276,7 @@ fn identities(path: &Path, residues: &Residues) -> Result<BTreeMap<PathBuf, Iden
             for chunk in paths.chunks(paths.len().div_ceil(4)) {
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut batch = BTreeMap::new();
-                    node_identities(chunk, owners, &mut batch)
+                    node_identities(chunk, &mut batch)
                         .map(|()| batch)
                         .map_err(source_error::WorkerError::capture)
                 }) {
@@ -405,7 +301,7 @@ fn identities(path: &Path, residues: &Residues) -> Result<BTreeMap<PathBuf, Iden
             out.extend(batch);
         }
     } else {
-        node_identities(&paths, owners, &mut out)?;
+        node_identities(&paths, &mut out)?;
     }
     identity_walk(&path.join("trees"), &mut out)?;
     Ok(out)
@@ -422,7 +318,6 @@ fn identity_walk(p: &Path, out: &mut BTreeMap<PathBuf, Identity>) -> Result<()> 
 }
 fn node_identities(
     paths: &[PathBuf],
-    owners: &BTreeSet<String>,
     out: &mut BTreeMap<PathBuf, Identity>,
 ) -> Result<()> {
     for dir in paths {
@@ -436,9 +331,6 @@ fn node_identities(
             &relative,
             None,
         )?;
-        if owners.contains(&crate::name(&dir)?) {
-            continue;
-        }
         out.insert(dir.clone(), (m.dev(), m.ino(), 0, 0));
         for file in ["node.md", "children"] {
             let p = dir.join(file);
@@ -459,7 +351,6 @@ pub(crate) struct Capture {
     pub store: Store,
     pub metadata: Metadata,
     physical: BTreeMap<PathBuf, Identity>,
-    residues: Residues,
 }
 impl Capture {
     /// Candidate validation executes unchanged_all after its policy/field checks.
@@ -468,39 +359,30 @@ impl Capture {
     pub(crate) fn read_for_validation(path: &Path) -> Result<Self> {
         source_error::context(crate::real_dir(path), Path::new("."), None)?;
         let path = fs::canonicalize(path)?;
-        let residues = residues(&path)?;
-        let physical = identities(&path, &residues)?;
-        let (store, metadata) = Store::capture_classified_mode(&path, &residues, true)?;
+        let physical = identities(&path)?;
+        let (store, metadata) = Store::capture_mode(&path, true)?;
         let capture = Self {
             store,
             metadata,
             physical,
-            residues,
         };
-        capture.residues.unchanged()?;
         require(
-            identities(&capture.store.path, &capture.residues)? == capture.physical,
+            identities(&capture.store.path)? == capture.physical,
             "changed source identity",
         )?;
         Ok(capture)
     }
 
     pub fn unchanged_all(&self) -> Result<()> {
-        self.residues.unchanged()?;
         require(
-            identities(&self.store.path, &self.residues)? == self.physical,
+            identities(&self.store.path)? == self.physical,
             "changed source identity",
         )?;
-        let (now, _) = Store::inventory_classified_mode(
-            &self.store.path,
-            &self.residues,
-            true,
-        )?;
+        let (now, _) = Store::inventory_mode(&self.store.path, true)?;
         require(
-            identities(&self.store.path, &self.residues)? == self.physical,
+            identities(&self.store.path)? == self.physical,
             "changed source identity",
         )?;
-        self.residues.unchanged()?;
         require(
             now == self.store.inventory,
             "changed store bytes",

@@ -50,8 +50,7 @@ pub fn dispatch_first_instructions(root: &Path) -> Result<()> {
     if cfg!(target_os = "linux") && root == Path::new("/workspace/knowledge")
         && Path::new("/run/workspace-view-enabled").is_file() && !private_workspace(root)
         && root.join(".git").is_dir() && !root.join(".sifttext/index.sqlite").try_exists()?
-        && { let config = config(root)?; crate::home_format::complete(&config)
-             && config[VERSION].as_u64().unwrap_or(0) == 0 }
+        && config(root)?[VERSION].as_u64().unwrap_or(0) == 0
         && crate::local::reader_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])? == "HEAD" {
         use std::os::unix::process::CommandExt;
         return Err(std::process::Command::new("/sbin/workspace-view").arg("first").current_dir("/").exec().into());

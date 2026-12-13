@@ -22,10 +22,6 @@ struct Pending {
     base: String,
     branch: String,
     explicit: BTreeSet<String>,
-    // Original submitted paths plus explicit descendant repairs. Core's own
-    // merge/status preparation must never enlist an untouched oversized node.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    authored_deltas: Vec<(String, String)>,
     // Exact Core-created transition; never permission for arbitrary draft edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_heads: Option<(String, String)>,
@@ -202,9 +198,8 @@ pub(crate) fn compact_completed_journals(common: &Path) -> Result<()> {
         let Ok(mut pending) = serde_json::from_slice::<Pending>(&bytes) else { continue };
         if pending.completed_head.is_some() && pending.home == home
             && draft_key(&pending.draft).is_ok_and(|id| id == key)
-            && (!pending.authored_deltas.is_empty() || pending.prepared_heads.is_some())
+            && pending.prepared_heads.is_some()
         {
-            pending.authored_deltas.clear();
             pending.prepared_heads = None;
             persist(&path, &pending)?;
         }
@@ -400,7 +395,7 @@ fn persist(path: &Path, pending: &Pending) -> Result<()> {
 }
 
 pub fn submit(policy: &Policy, request: &checked_publication::Request) -> Result<Value> {
-    submit_with_status(policy, request, false, PublicationReview::default(), None).map_err(|error| {
+    submit_with_status(policy, request, false, PublicationReview::default()).map_err(|error| {
         format!("submission completion unknown unless reported below; retain files and original submit arguments for retry: {error}").into()
     })
 }
@@ -409,7 +404,7 @@ pub fn submit(policy: &Policy, request: &checked_publication::Request) -> Result
 /// changes are explicit; the combined candidate still passes the ordinary gate.
 /// A retained native request always keeps its original, frozen intents.
 pub fn submit_received(policy: &Policy, request: &checked_publication::Request) -> Result<Value> {
-    submit_with_status(policy, request, true, PublicationReview::default(), None).map_err(|error| {
+    submit_with_status(policy, request, true, PublicationReview::default()).map_err(|error| {
         format!("received submission completion unknown; retain files and original arguments for retry: {error}").into()
     })
 }
@@ -423,20 +418,9 @@ pub fn submit_with_options(
     received: bool,
     review: PublicationReview<'_>,
 ) -> Result<Value> {
-    submit_with_status(policy, request, received, review, None).map_err(|error| {
+    submit_with_status(policy, request, received, review).map_err(|error| {
         format!("submission completion unknown unless reported below; retain files and original submit arguments for retry: {error}").into()
     })
-}
-
-/// Only the format importer supplies an order-only view of its original baseline.
-/// Actual ancestry, conditional publication, checks and cleanup stay unchanged.
-pub(crate) fn submit_migration(
-    policy: &Policy,
-    request: &checked_publication::Request,
-    baseline: &str,
-) -> Result<Value> {
-    let review = PublicationReview { accept_despite_findings: true, migration: true, ..Default::default() };
-    submit_with_status(policy, request, false, review, Some(baseline))
 }
 
 fn submit_with_status(
@@ -444,7 +428,6 @@ fn submit_with_status(
     request: &checked_publication::Request,
     received: bool,
     review: PublicationReview<'_>,
-    migration_baseline: Option<&str>,
 ) -> Result<Value> {
     let mut request = request.clone();
     require(
@@ -480,14 +463,6 @@ fn submit_with_status(
         None
     };
     let mut received_reader = None;
-    if let Some(baseline) = migration_baseline {
-        // Only the historical base needs the imported ordering view. Let the
-        // normal publisher reconcile a concurrently accepted current-format
-        // head; its immutable reader still rejects an unconverted head.
-        let mut reader = crate::git_snapshot::GitReader::new(policy, home)?;
-        reader.imported_baseline = Some((base.clone(), baseline.to_owned()));
-        received_reader = Some(reader);
-    }
     if received {
         require(request.explicit.is_empty(), "received status selection cannot include manual intents")?;
         request.explicit = if let Some(saved) = retained.as_ref().filter(|saved| saved.commit == *commit) {
@@ -538,7 +513,6 @@ fn submit_with_status(
             base: base.clone(),
             branch,
             explicit: request.explicit.clone(),
-            authored_deltas: vec![(base.clone(), commit.clone())],
             prepared_heads: None,
             prepared_delta: None,
             completed_head: None,
@@ -597,11 +571,6 @@ fn submit_with_status(
             && ancestor(tip, commit)? && reader_git(draft, &["rev-parse", "HEAD"])? == *commit,
             "repair COMMIT must be the clean draft HEAD descended from the recorded preparation; retain original journal")?;
         checked_publication::clean(draft, commit)?;
-        let repair_delta = (tip.clone(), commit.clone());
-        if pending.authored_deltas.is_empty() {
-            pending.authored_deltas.push((base.clone(), pending.commit.clone()));
-        }
-        pending.authored_deltas.push(repair_delta);
         pending.commit = commit.clone();
         pending.explicit = request.explicit.clone();
         pending.prepared_heads = None;
@@ -632,16 +601,6 @@ fn submit_with_status(
             },
         )
     } else {
-        if received_reader.is_none() {
-            received_reader = Some(crate::git_snapshot::GitReader::new(policy, home)?);
-        }
-        if !pending.authored_deltas.is_empty() {
-            let mut authored = BTreeSet::new();
-            for (base, commit) in &pending.authored_deltas {
-                authored.extend(crate::migration_size::submitted_nodes(home, base, commit)?);
-            }
-            received_reader.as_mut().ok_or("missing submitted Git reader")?.submitted_nodes = Some(authored);
-        }
         let previous_heads = pending.prepared_heads.clone();
         let record = |from: &str, to: &str| {
             let main = reader_git(home, &["rev-parse", "refs/heads/main"])?;
@@ -706,11 +665,7 @@ fn submit_with_status(
             output["publication"] = json!(if receipt.published || accepted.is_some() {
                 "accepted_incomplete"
             } else if receipt.accepted_before.is_some()
-                && (receipt.candidate.is_some()
-                    // Immutable submitted-tree validation happens before any
-                    // preparation record or conditional accepted-ref update.
-                    || (receipt.check == "migration_size_repair"
-                        && receipt.failure_kind == Some("invalid_candidate")))
+                && receipt.candidate.is_some()
                 && receipt.check != "conditional_ref_race"
             {
                 "not_accepted"
@@ -759,7 +714,6 @@ fn submit_with_status(
         finishing_stage = "draft_cleanup";
         if !recovering_cleanup {
             pending.completed_head = Some(target.to_owned());
-            pending.authored_deltas.clear();
             pending.prepared_heads = None;
             // Persist acceptance custody before deleting anything. A retry
             // finishes this exact draft even if .git or the root is already gone.

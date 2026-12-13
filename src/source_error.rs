@@ -152,9 +152,6 @@ fn classify(error: &(dyn Error + 'static)) -> (&'static str, &'static str, &'sta
             "expected a real directory, not a file or symlink"
         }
         "nonempty node directory marker" => "nodes/.keep must be an empty regular file",
-        "empty source-less node directory" | "unknown source-less node resource" => {
-            "node.md is missing and this is not a verified deleted-node residue"
-        }
         _ if text.starts_with("not a real directory: ") => {
             "expected a real directory, not a file or symlink"
         }

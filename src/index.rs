@@ -1,8 +1,7 @@
 //! Rebuildable per-working-view SQLite. Authored files remain the only source.
 mod current;
 mod git;
-pub(crate) mod residue;
-pub(crate) use current::{cached, refresh_current, retire_host_index, with_current, with_current_read_only};
+pub(crate) use current::{refresh_current, retire_host_index, with_current, with_current_read_only};
 use crate::{Policy, Result, sha256};
 use serde::Serialize;
 use serde_json::Value;
@@ -131,7 +130,6 @@ fn processing_identity() -> &'static str {
                 include_str!("ordering.rs"),
                 include_str!("index/git.rs"),
                 include_str!("git_snapshot.rs"),
-                include_str!("index/residue.rs"),
                 include_str!("source_version.rs"),
                 include_str!("status.rs"),
                 include_str!("search.rs"),

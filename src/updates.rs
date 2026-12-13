@@ -408,11 +408,7 @@ fn retire_releases(root: &Path, state: &State) {
                 .is_ok_and(|receipt| receipt.version == info.version && receipt.source == info.source
                     && receipt.format == info.format && digest(&receipt.asset_sha256)
                     && name == format!("{}-{}", info.version, receipt.asset_sha256));
-            let patched = load::<crate::patch_build::BuildReceipt>(&path.join(".sifttext-build.json"))
-                .is_ok_and(|receipt| digest(&receipt.inputs)
-                    && name == format!("{}-patched-{}", info.version, receipt.inputs)
-                    && crate::patch_build::fingerprint(&path).is_ok_and(|inputs| inputs == receipt.inputs));
-            if official || patched {
+            if official {
                 fs::remove_dir_all(path)?;
             }
         }
@@ -612,159 +608,6 @@ fn verify_cached_application(path: &Path, manifest: &Manifest, asset: &Asset) ->
     )
 }
 
-/// Build or reuse a checked source package, leaving the source and working release intact.
-fn build_candidate(root: &Path, source: &Path) -> Result<PathBuf> {
-    let info = package(source)?;
-    let inputs = crate::patch_build::fingerprint(source)?;
-    let releases = root.join("releases");
-    let candidate = releases.join(format!("{}-patched-{inputs}", info.version));
-    match fs::symlink_metadata(&candidate) {
-        Ok(metadata) => {
-            require(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "unsafe cached patched candidate",
-            )?;
-            let cached = package(&candidate)?;
-            let receipt: crate::patch_build::BuildReceipt =
-                load(&candidate.join(".sifttext-build.json"))?;
-            require(
-                cached.version == info.version
-                    && cached.source == info.source
-                    && cached.format == info.format,
-                "cached patched package identity differs from source",
-            )?;
-            crate::patch_build::verify_receipt(
-                &candidate,
-                &receipt,
-                &cached.version,
-                &cached.source,
-                cached.format,
-                &inputs,
-            )?;
-            require(
-                crate::patch_build::fingerprint(&candidate)? == inputs,
-                "cached patched source inputs changed; preserve it and rebuild",
-            )?;
-            checked_runtime(&candidate)?;
-            return Ok(candidate);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let cache = root.join("build-cache");
-    match fs::symlink_metadata(&cache) {
-        Ok(metadata) => require(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "unsafe source-build cache",
-        )?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cache)?,
-        Err(error) => return Err(error.into()),
-    }
-    let target = cache.join("target");
-    let built = Command::new("sh")
-        .arg("scripts/build.sh")
-        .arg("--release")
-        .current_dir(source)
-        .env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_NET_OFFLINE", "true")
-        .output()?;
-    require(
-        built.status.success(),
-        &format!(
-            "patched source build failed; retain the working release: {}",
-            String::from_utf8_lossy(&built.stderr)
-        ),
-    )?;
-    fs::copy(target.join("release/sifttext"), source.join("sifttext"))?;
-    let receipt = crate::patch_build::write_receipt(
-        source,
-        &info.version,
-        &info.source,
-        info.format,
-        &inputs,
-    )?;
-    persist(&source.join(".sifttext-build.json"), &receipt)?;
-    checked_runtime(source)?;
-    fs::rename(source, &candidate)?;
-    Ok(candidate)
-}
-
-/// Build a patched copy of an official source package; leave the verified official cache intact.
-fn patched_candidate(
-    root: &Path,
-    home: &Path,
-    official: &Path,
-    manifest: &Manifest,
-) -> Result<Option<PathBuf>> {
-    let temp = tempfile::tempdir_in(root.join("releases"))?;
-    let source = temp.path().join("source");
-    copy_tree(official, &source)?;
-    let patches = crate::patch_build::apply_recorded(&source, home)?;
-    if patches.is_empty() {
-        return Ok(None);
-    }
-    let info = package(&source)?;
-    require(
-        info.version == manifest.application.version
-            && info.source == manifest.application.source
-            && info.format == manifest.application.format,
-        "patched source package identity differs from release",
-    )?;
-    build_candidate(root, &source).map(Some)
-}
-
-fn rebuild_active(root: &Path, state: &mut State) -> Result<Value> {
-    require(
-        state.pending.is_none(),
-        "finish the pending update before rebuilding",
-    )?;
-    let active = root.join(&state.application);
-    let temp = tempfile::tempdir_in(root.join("releases"))?;
-    let source = temp.path().join("source");
-    copy_tree(&active, &source)?;
-    crate::patch_build::apply_recorded(&source, &state.home)?;
-    let candidate = build_candidate(root, &source)?;
-    let relative = candidate.strip_prefix(root)?.to_owned();
-    let info = package(&candidate)?;
-    let receipt: crate::patch_build::BuildReceipt = load(&candidate.join(".sifttext-build.json"))?;
-    let pinned = format!("local-{}", &receipt.inputs[..40]);
-    let previous = Recovery {
-        application: state.application.clone(),
-        application_sha256: state.application_sha256.clone(),
-        knowledge: state.knowledge.clone(),
-        baseline: state.baseline.clone(),
-        update_commit: None,
-        update_base: None,
-    };
-    persist(
-        &root.join("activation.json"),
-        &json!({
-            "application":relative,
-            "application_sha256":receipt.executable.clone(),
-            "knowledge":state.knowledge,
-            "baseline":state.baseline,
-            "previous":Some(previous.clone()),
-            "pinned":pinned,
-        }),
-    )?;
-    ready_home(&candidate, &state.home, None)?;
-    set_update_config(&state.home, "pinned", &pinned)?;
-    activate(root, &candidate)?;
-    state.application = relative;
-    state.application_sha256 = receipt.executable;
-    state.previous = Some(previous);
-    persist(&root.join("state.json"), state)?;
-    fs::remove_file(root.join("activation.json"))?;
-    retire_releases(root, state);
-    Ok(json!({
-        "status":"rebuilt",
-        "application":info.version,
-        "source":info.source,
-        "pinned":pinned,
-        "path":candidate,
-    }))
-}
-
 fn checked_runtime(path: &Path) -> Result<Policy> {
     let output = Command::new(path.join("sifttext"))
         .arg("runtime-check")
@@ -886,37 +729,11 @@ fn candidate_command(app: &Path, command: &str, home: &Path) -> Result<()> {
     let output = Command::new(app.join("sifttext"))
         .arg(command).arg(home)
         .env_remove("SIFTTEXT_INSTALL_ROOT")
-        .env(UPDATE_CALLER, local::runtime()?)
         .output()?;
     std::io::stderr().write_all(&output.stderr)?;
     require(output.status.success(), &format!(
         "target release preparation failed for {} ({command}); keep the update journal and run `sifttext update --resume`: {}",
         home.display(), String::from_utf8_lossy(&output.stdout)))
-}
-
-/// Runtime of the updater that spawned a target-release command.
-const UPDATE_CALLER: &str = "SIFTTEXT_UPDATE_CALLER";
-
-/// Incoming preparation runs under the updater's installation lock. Its
-/// caller still publishes with the outgoing process before ready_home prepares
-/// the incoming reader. Keep that selected process's derived state usable too.
-pub fn prepare_outgoing_reader(home: &Path) -> Result<()> {
-    let incoming = local::runtime()?;
-    // A cached release can update an installation whose older updater cannot
-    // read its package. That caller publishes with the incoming reader, and
-    // the active reader may predate the home format converted just before.
-    if let Some(caller) = std::env::var_os(UPDATE_CALLER)
-        && fs::canonicalize(caller)? == incoming
-    {
-        return Ok(());
-    }
-    let Some(root) = incoming.parent().and_then(Path::parent) else { return Ok(()) };
-    if !root.join("state.json").is_file() { return Ok(()) }
-    let state: State = load(&root.join("state.json"))?;
-    if fs::canonicalize(home)? != fs::canonicalize(&state.home)? { return Ok(()) }
-    let outgoing = fs::canonicalize(root.join("current"))?;
-    if outgoing == incoming { return Ok(()) }
-    candidate_command(&outgoing, "index", home)
 }
 
 fn prepare_views(app: &Path, home: &Path) -> Result<usize> {
@@ -1313,27 +1130,11 @@ fn apply(
             )?;
             fs::rename(&prepared, &destination)?;
         }
-        match patched_candidate(root, &state.home, &destination, manifest) {
-            Ok(Some(candidate)) => candidate.strip_prefix(root)?.to_owned(),
-            Ok(None) => path,
-            Err(error) => {
-                return Ok(json!({
-                    "status":"needs_agent",
-                    "reason":"patched_build_failed",
-                    "error":error.to_string(),
-                    "application":manifest.application.version,
-                    "active_application":state.application,
-                    "guide":state.home.join("nodes/8b5361e1-20d7-42a9-9dca-26ba3bac9f25/node.md"),
-                }));
-            }
-        }
+        path
     } else {
         state.application.clone()
     };
     let policy = checked_runtime(&root.join(&app))?;
-    // The incoming executable owns format conversion, including skipped releases.
-    // Older updaters reach the same importer through their incoming index command.
-    candidate_command(&root.join(&app), "prepare-home", &state.home)?;
     if !kb_changed {
         return finish(root, state, manifest, &app, None, None, state.baseline.clone());
     }
@@ -1422,13 +1223,10 @@ fn merge_knowledge(
     }
     if let Err(error) = merge {
         let conflicts = git(&draft, &["diff", "--name-only", "--diff-filter=U"])?;
-        let remaining = take_official_where_mechanical(&draft, &conflicts)?;
-        if conflicts.is_empty() || !remaining.is_empty() {
-            let paths = repair_paths(policy, &state.home)?;
-            return Ok(
-                json!({"status":"needs_agent","worktree":draft,"conflict_paths":remaining.join("\n"),"error":error.to_string(),"resume":"sifttext update --resume","repair":paths}),
-            );
-        }
+        let paths = repair_paths(policy, &state.home)?;
+        return Ok(
+            json!({"status":"needs_agent","worktree":draft,"conflict_paths":conflicts,"error":error.to_string(),"resume":"sifttext update --resume","repair":paths}),
+        );
     }
     // Record the authored merge; submit normalizes the exact combined Git candidate.
     git(&draft, &["add", "--", "nodes", "trees"])?;
@@ -1441,61 +1239,6 @@ fn merge_knowledge(
         ],
     )?;
     resume(root, state, preflight, submission)
-}
-/// Home-format conversion rewrites every legacy node mechanically: positions
-/// replace shared child lists and wiki references become relative links. Where
-/// that is the only local difference from the previous official text, the
-/// incoming official text is the merge. Returns the conflicts that remain.
-fn take_official_where_mechanical(draft: &Path, conflicts: &str) -> Result<Vec<String>> {
-    let blob = |stage: u8, path: &str| -> Result<Option<String>> {
-        let output = crate::checked_publication::run_command(local::reader_command(
-            draft, &["cat-file", "blob", &format!(":{stage}:{path}")]))?;
-        Ok(if output.status.success() { String::from_utf8(output.stdout).ok() } else { None })
-    };
-    let mechanical = |text: &str| -> Option<String> {
-        let linked = crate::migration_size::convert_links(text).ok()?;
-        Some(crate::ordering::without_position(&crate::migration_size::without_record(&linked)))
-    };
-    let mut remaining = Vec::new();
-    for path in conflicts.lines().filter(|path| !path.is_empty()) {
-        let stages = if path.ends_with("/node.md") {
-            (blob(1, path)?, blob(2, path)?, blob(3, path)?)
-        } else {
-            (None, None, None)
-        };
-        let (Some(previous), Some(home_text), Some(official)) = stages else {
-            remaining.push(path.to_owned());
-            continue;
-        };
-        let previous = mechanical(&previous);
-        if previous.is_none() || previous != mechanical(&home_text) {
-            remaining.push(path.to_owned());
-            continue;
-        }
-        // Update drafts are sparse; the conflicted file is materialized, and
-        // --sparse stages it without widening the checkout.
-        let file = draft.join(path);
-        if let Some(parent) = file.parent() { fs::create_dir_all(parent)?; }
-        fs::write(&file, official)?;
-        git(draft, &["add", "--sparse", "--", path])?;
-    }
-    Ok(remaining)
-}
-fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(source)?;
-    if meta.file_type().is_symlink() {
-        symlink(fs::read_link(source)?, dest)?;
-    } else if meta.is_dir() {
-        fs::create_dir(dest)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
-        }
-    } else {
-        require(meta.is_file(), "unexpected package entry")?;
-        fs::copy(source, dest)?;
-    }
-    Ok(())
 }
 const CONFIG_FILE: &str = ".sifttext/config.json";
 
@@ -1796,9 +1539,6 @@ pub fn update_with_submission_receipt(
         }
         prepare_activation(root, &state, activation["baseline"].as_str())?;
         activate(root, &root.join(&app))?;
-        if let Some(pinned) = activation.get("pinned").and_then(Value::as_str) {
-            set_update_config(&state.home, "pinned", pinned)?;
-        }
         state.application = app;
         state.application_sha256 = activation["application_sha256"]
             .as_str()
@@ -1834,9 +1574,6 @@ pub fn update_with_submission_receipt(
             return resume(root, &mut state, &mut preflight, submission);
         }
         return Ok(json!({"status":"recovered"}));
-    }
-    if mode == "--rebuild" {
-        return rebuild_active(root, &mut state);
     }
     if mode == "--resume" {
         if recovering {

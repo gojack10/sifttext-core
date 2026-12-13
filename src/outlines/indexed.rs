@@ -7,7 +7,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path, sync::OnceLock};
+use std::{collections::BTreeSet, sync::OnceLock};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS outline_projection (
@@ -41,8 +41,16 @@ fn processing() -> &'static str {
     })
 }
 
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn indexed_current(connection: &Connection) -> Result<bool> {
-    if !crate::index::residue::table_exists(connection, "outline_projection")? {
+    if !table_exists(connection, "outline_projection")? {
         return Ok(false);
     }
     Ok(connection.query_row(
@@ -150,7 +158,6 @@ fn structural_diagnostic(connection: &Connection) -> Result<Option<String>> {
 /// new roots come from the current edges, so a move updates both sides.
 pub(crate) fn refresh_indexed_from(
     connection: &Connection,
-    root: &Path,
     changed: &BTreeSet<String>,
     force: bool,
 ) -> Result<u64> {
@@ -162,11 +169,6 @@ pub(crate) fn refresh_indexed_from(
             |row| row.get(0),
         )
         .optional()?;
-    // Older updaters can publish once with their outgoing reader after the
-    // incoming reader has already built this projection during conversion.
-    if previous.is_none() || crate::index::residue::table_exists(connection, "outline_cache")? {
-        crate::index::residue::retire_legacy_outlines(connection, root)?;
-    }
     let all = force || previous != Some(None);
     connection.execute_batch("DELETE FROM outline_selected; DELETE FROM outline_changed;")?;
     let mut affected = BTreeSet::new();

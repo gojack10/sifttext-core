@@ -35,8 +35,6 @@ pub(crate) const GIT_CONFIG_FENCES: [&str; 10] = [
     "-c", "diff.external=",
 ];
 
-pub(crate) mod patch_build;
-
 pub mod account;
 pub(crate) mod candidate_validation;
 #[path = "vendor/leviathan/card.rs"]
@@ -49,9 +47,7 @@ mod coherent_capture;
 pub(crate) mod git_snapshot;
 pub mod hosted_checks;
 pub mod hosted_drafter;
-pub mod home_format;
 pub mod node_links;
-pub mod migration_size;
 pub(crate) mod source_version;
 pub mod index;
 pub mod lean_render;
@@ -65,7 +61,6 @@ pub mod native_kb;
 pub mod outline_rows;
 pub mod outlines;
 pub mod ordering;
-mod order_migration;
 pub mod tree_render;
 pub mod tree_selection;
 pub mod sync_policy;
@@ -344,7 +339,7 @@ fn node_entries(path: &Path) -> Result<Vec<PathBuf>> {
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     require(
-        meta.is_file() && meta.len() <= migration_size::input_limit(path) as u64,
+        meta.is_file() && meta.len() <= LIMIT as u64,
         "unsafe or oversized authored file",
     )?;
     #[cfg(unix)]
@@ -353,7 +348,7 @@ fn read_regular(path: &Path) -> Result<Vec<u8>> {
         require(meta.nlink() == 1, "hard-linked authored file")?;
     }
     let bytes = fs::read(path)?;
-    require(bytes.len() <= migration_size::input_limit(path), "oversized authored file")?;
+    require(bytes.len() <= LIMIT, "oversized authored file")?;
     Ok(bytes)
 }
 
@@ -535,50 +530,33 @@ fn inventory_entries(
 
 impl Store {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        real_dir(path)?;
-        let path = fs::canonicalize(path)?;
-        let residues = coherent_capture::residues(&path)?;
-        Ok(Self::capture_classified_mode(&path, &residues, false)?.0)
+        Ok(Self::capture_mode(path, false)?.0)
     }
 
-    pub(crate) fn capture_classified_mode(
+    pub(crate) fn capture_mode(
         path: &Path,
-        residues: &coherent_capture::Residues,
         compact: bool,
     ) -> Result<(Self, coherent_capture::Metadata)> {
         real_dir(path)?;
         let path = fs::canonicalize(path)?;
-        let (files, dirs) = Self::inventory_classified_mode(&path, residues, compact)?;
-        let captured = coherent_capture::from_inventory_mode(path, files, dirs, compact)?;
-        residues.unchanged()?;
-        Ok(captured)
+        let (files, dirs) = Self::inventory_mode(&path, compact)?;
+        coherent_capture::from_inventory_mode(path, files, dirs, compact)
     }
 
     // Shared by initial parsing and freshness-only recapture.
-    pub(crate) fn inventory_classified_mode(
+    pub(crate) fn inventory_mode(
         path: &Path,
-        residues: &coherent_capture::Residues,
         compact: bool,
     ) -> Result<(BTreeMap<PathBuf, Entry>, BTreeMap<String, PathBuf>)> {
         real_dir(path)?;
         real_dir(&path.join("nodes"))?;
         real_dir(&path.join("trees"))?;
-        residues.unchanged()?;
         let mut files = BTreeMap::new();
         if compact {
             inventory_entries(&entries(path)?, path, &mut files, true)?;
         } else {
             inventory(path, path, &mut files)?;
         }
-        files.retain(|p, _| {
-            let mut parts = p.components();
-            !(parts.next().is_some_and(|p| p.as_os_str() == "nodes")
-                && parts
-                    .next()
-                    .and_then(|p| p.as_os_str().to_str())
-                    .is_some_and(|id| residues.contains(id)))
-        });
-        residues.unchanged()?;
         let mut dirs = BTreeMap::new();
         for (rel, entry) in &files {
             if rel.parent() == Some(Path::new("nodes")) && rel != Path::new("nodes/.keep") {
@@ -586,7 +564,6 @@ impl Store {
                 dirs.insert(name(rel)?, path.join(rel));
             }
         }
-        residues.unchanged()?;
         Ok((files, dirs))
     }
 }
@@ -859,7 +836,7 @@ impl Policy {
 
     fn verify_stamp(&self) -> Result<()> {
         let project = &self.project;
-        for manifest in ["build/candidate.sha256", "build/graph-policy.sha256", "build/order-migration.sha256"] {
+        for manifest in ["build/candidate.sha256", "build/graph-policy.sha256"] {
             let contents = fs::read_to_string(project.join(manifest)).map_err(|error| {
                 // Keep the OS error kind so an absent stamp is not reported as unknown.
                 std::io::Error::new(
@@ -957,16 +934,6 @@ impl Policy {
             "STG1 REJECT\n".len(),
             policy_deadline(graph)?,
         )
-    }
-
-    pub(crate) fn order_migration(&self, words: &[usize], nodes: usize, hints: usize) -> Result<()> {
-        self.verify_stamp()?;
-        let wire = wire_text(words)?;
-        let verdict = invoke_bounded_with_deadline(
-            &self.project.join("build/order-migration"), wire.as_bytes(),
-            "STOM1 REJECT\n".len(), policy_budget(nodes.max(hints), nodes.saturating_add(hints))?,
-        )?;
-        require(verdict == "STOM1 VALID\n", "legacy ordering conversion rejected; retain the migration draft")
     }
 
     pub(crate) fn graph_valid(&self, s: &Store) -> Result<bool> {

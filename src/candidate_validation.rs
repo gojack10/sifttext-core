@@ -188,7 +188,6 @@ fn failure_kind(stage: &str, error: &(dyn std::error::Error + 'static)) -> &'sta
             | "changed authored bytes"
             | "changed store bytes"
             | "changed base bytes"
-            | "changed residue identity"
             | "changed historical Git source" => "source_changed",
             _ => "unknown",
         };
@@ -476,9 +475,9 @@ fn field_rows(report: &mut Report, id: &str, errors: u8) {
 }
 
 fn intrinsic_node_rows(report: &mut Report, id: &str, field_errors: u8,
-    references: impl Iterator<Item = impl AsRef<str>>, state: Option<&State>, body_nonblank: bool, tokens: Option<usize>, allowance: bool) {
+    references: impl Iterator<Item = impl AsRef<str>>, state: Option<&State>, body_nonblank: bool, tokens: Option<usize>) {
     field_rows(report, id, field_errors);
-    if let Some(tokens) = tokens && tokens > CEILING && !allowance {
+    if let Some(tokens) = tokens && tokens > CEILING {
         report.reject(Some(id), "content_over_limit", CEILING_RULE, Some(tokens));
     }
     let mut targets = BTreeSet::new();
@@ -687,8 +686,7 @@ fn check(
         let parsed = crate::source_error::context(
             (|| crate::markdown(std::str::from_utf8(&bytes)?))(), &path, None)?;
         let tokens = crate::token_count::ordinary(&parsed.authored.content);
-        let allowance = report.observe("migration_size", crate::migration_size::permitted(std::str::from_utf8(&bytes)?))?;
-        if bytes.len() > crate::LIMIT && !allowance {
+        if bytes.len() > crate::LIMIT {
             report.reject(Some(id), "file_over_limit", CEILING_RULE, None);
         }
         let fields = &candidate.metadata[id];
@@ -696,7 +694,7 @@ fn check(
         intrinsic_node_rows(report, id, intrinsic_fields(&fields.iter()
             .map(|(key, value)| (key.as_str(), value.as_str())).collect()),
             node.see_also.iter().map(|reference| &reference.target), requested.as_ref().ok(),
-            !parsed.authored.content.trim().is_empty(), Some(tokens), allowance);
+            !parsed.authored.content.trim().is_empty(), Some(tokens));
         let requested = match requested {
             Ok(s) => s,
             Err(_) => {
@@ -778,7 +776,6 @@ fn check(
 #[derive(Clone, Copy)]
 pub(crate) enum GitValidation {
     Standard,
-    ImportedBase,
     ReceivedFastForward { reuse_ceiling: bool },
 }
 
@@ -832,7 +829,6 @@ fn check_git(
     ))?;
     report.graph.mode = graph.mode;
     report.graph.reason = match (graph.mode, validation) {
-        ("full_law", GitValidation::ImportedBase) => "imported baseline is not the exact accepted-before tree",
         ("full_law", GitValidation::ReceivedFastForward { .. }) => "indexed full law for a received fast-forward",
         _ => graph.reason,
     };
@@ -850,12 +846,12 @@ fn check_git(
     let mut within_byte_ceiling = 0;
     for (id, facts) in &candidate.nodes {
         // Both Git views verified the note path and regular-file mode. Blob
-        // equality preserves the parsed body, byte length and allowance evidence.
-        let (tokens, allowance) = if reuse_ceiling
+        // equality preserves the parsed body and byte length.
+        let tokens = if reuse_ceiling
             && before.nodes.get(id).is_some_and(|prior| prior.blob == facts.blob)
         {
             inherited += 1;
-            (None, false)
+            None
         } else {
             // Ordinary BPE merges bytes, so every token consumes at least
             // one byte. An exact count is needed only if the body could exceed the limit.
@@ -865,17 +861,13 @@ fn check_git(
             } else {
                 report.observe("candidate_tokens", reader.ceiling_count(candidate, id))?
             };
-            let allowance = if facts.migration_size {
-                let bytes = reader.bytes(candidate, id)?;
-                report.observe("migration_size", crate::migration_size::permitted(std::str::from_utf8(&bytes)?))?
-            } else { false };
-            if facts.len > crate::LIMIT as u64 && !allowance {
+            if facts.len > crate::LIMIT as u64 {
                 report.reject(Some(id), "file_over_limit", CEILING_RULE, None);
             }
-            (tokens, allowance)
+            tokens
         };
         intrinsic_node_rows(report, id, facts.field_errors, facts.reference_targets.iter(),
-            Some(&facts.state), facts.body_nonblank, tokens, allowance);
+            Some(&facts.state), facts.body_nonblank, tokens);
     }
     if std::env::var_os("SIFTTEXT_RETRIEVAL_TRACE").is_some() {
         eprintln!(

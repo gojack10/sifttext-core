@@ -120,7 +120,7 @@ fn decode(pipe: impl Read) -> Result<Packet> {
         require(
             known
                 && (kind != 0 || len == 0)
-                && len <= crate::migration_size::input_limit(&path) as u64,
+                && len <= crate::LIMIT as u64,
             "unsupported native input",
         )?;
         total = total.checked_add(len).ok_or("native size overflow")?;

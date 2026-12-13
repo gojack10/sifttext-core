@@ -209,7 +209,7 @@ pub(super) fn refresh(
     drop(positions);
     let outlines = Instant::now();
     work.outline_rows_written =
-        crate::outlines::refresh_indexed_from(&tx, root, &BTreeSet::new(), true)?;
+        crate::outlines::refresh_indexed_from(&tx, &BTreeSet::new(), true)?;
     work.outline_refresh_us += outlines.elapsed().as_micros();
     let postings = || -> Result<()> {
         if let Some(documents) = documents {
