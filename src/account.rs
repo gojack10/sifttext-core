@@ -510,7 +510,7 @@ fn oauth_error_name(value: Option<&str>) -> &'static str {
         Some("invalid_grant") => "invalid_grant (expired/revoked grant or callback mismatch)",
         Some("unauthorized_client") => "unauthorized_client (client flow configuration)",
         Some("access_denied") => "access_denied (authorization not granted)",
-        Some("temporarily_unavailable") => "temporarily_unavailable",
+        Some("temporarily_unavailable") => "temporarily_unavailable (sign-in expired; run sifttext login to retry)",
         _ => "unrecognized authorization error",
     }
 }
@@ -855,14 +855,29 @@ fn decode(value: &str) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+enum Callback {
+    Code(String),
+    Restart,
+    Ignore,
+}
+
+fn redirect_browser(stream: &mut TcpStream, url: &str) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 303 See Other\r\nLocation: {url}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )?;
+    Ok(())
+}
+
 fn callback(
     stream: &mut TcpStream,
     authority: &str,
     state: &str,
     expected_issuer: Option<&str>,
     remaining: Duration,
-) -> Result<String> {
+) -> Result<Callback> {
     let deadline = Instant::now() + remaining;
+    stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
@@ -872,10 +887,26 @@ fn callback(
         }
         stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))))?;
         let mut byte = [0];
-        if stream.read(&mut byte)? == 0 || bytes.len() >= 16384 {
-            return Err("invalid callback request".into());
+        match stream.read(&mut byte) {
+            Ok(0) if bytes.is_empty() => return Ok(Callback::Ignore),
+            Ok(0) => return Err("invalid callback request".into()),
+            Ok(_) => {
+                if bytes.len() >= 16384 {
+                    return Err("invalid callback request".into());
+                }
+                bytes.push(byte[0]);
+            }
+            Err(e)
+                if bytes.is_empty()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(Callback::Ignore);
+            }
+            Err(e) => return Err(e.into()),
         }
-        bytes.push(byte[0]);
     }
     let request = std::str::from_utf8(&bytes)?;
     let mut lines = request.split("\r\n");
@@ -894,6 +925,13 @@ fn callback(
         .collect();
     if hosts != [authority] {
         return Err("callback redirect host mismatch".into());
+    }
+    if target == "/favicon.ico" {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        return Ok(Callback::Ignore);
     }
     let query = target
         .strip_prefix("/callback?")
@@ -915,11 +953,17 @@ fn callback(
         return Err("authorization callback issuer mismatch".into());
     }
     if fields.contains_key("error") {
+        if fields.get("error").map(String::as_str) == Some("temporarily_unavailable")
+            && fields.get("error_description").map(String::as_str) == Some("authentication_expired")
+        {
+            return Ok(Callback::Restart);
+        }
         return Err(format!("Browser authorization failed: {}", oauth_error_name(fields.get("error").map(String::as_str))).into());
     }
     fields
         .remove("code")
         .filter(|s| !s.is_empty())
+        .map(Callback::Code)
         .ok_or_else(|| "missing callback code".into())
 }
 
@@ -935,32 +979,33 @@ fn authorize(
     listener.set_nonblocking(true)?;
     let authority = listener.local_addr()?.to_string();
     let redirect = format!("http://{authority}/callback");
-    let state = random()?;
-    let verifier = random()?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let client_id = provider.client_id.as_str();
     let scope = if combined { "openid account:read mcp" }
         else if resource == account_resource()? { "openid account:read" }
         else { "openid mcp" };
-    let url = format!(
-        "{}?{}", provider.authorization,
-        form(&[
-            ("response_type", "code"),
-            ("client_id", client_id),
-            ("redirect_uri", &redirect),
-            ("state", &state),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-            ("scope", scope),
-            ("resource", resource),
-        ])
-    );
+    let build_auth = || -> Result<(String, String, String)> {
+        let state = random()?;
+        let verifier = random()?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let url = format!(
+            "{}?{}", provider.authorization,
+            form(&[
+                ("response_type", "code"),
+                ("client_id", client_id),
+                ("redirect_uri", &redirect),
+                ("state", &state),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("scope", scope),
+                ("resource", resource),
+            ])
+        );
+        Ok((state, verifier, url))
+    };
+    let (mut state, mut verifier, url) = build_auth()?;
     if let Some(mut stream) = browser_callback.take() {
         // Continue from the verified callback in the tab that started login.
-        write!(
-            stream,
-            "HTTP/1.1 303 See Other\r\nLocation: {url}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-        )?;
+        redirect_browser(&mut stream, &url)?;
     } else {
         writeln!(
             std::io::stdout(),
@@ -972,9 +1017,11 @@ fn authorize(
     let seconds = std::env::var("SIFTTEXT_AUTH_TIMEOUT_SECONDS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| *s > 0 && *s <= 600)
-        .unwrap_or(180);
+        .filter(|s| *s > 0 && *s <= 1800)
+        .unwrap_or(600);
     let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut restarts = 0u8;
+    const MAX_RESTARTS: u8 = 2;
     let code = loop {
         if Instant::now() >= deadline {
             return Err("browser sign-in timed out; run sifttext login to retry".into());
@@ -984,16 +1031,42 @@ fn authorize(
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let result = callback(
+                match callback(
                     &mut stream,
                     &authority,
                     &state,
                     if provider.verify_callback_issuer { Some(&provider.issuer) } else { None },
                     deadline.saturating_duration_since(Instant::now()),
-                );
-                // Reply after account verification, or redirect to the next resource.
-                *browser_callback = Some(stream);
-                break result?;
+                ) {
+                    Ok(Callback::Code(code)) => {
+                        // Reply after account verification, or redirect to the next resource.
+                        *browser_callback = Some(stream);
+                        break code;
+                    }
+                    Ok(Callback::Ignore) => continue,
+                    Ok(Callback::Restart) if restarts < MAX_RESTARTS => {
+                        // Stale login session (e.g. user already signed in via another tab);
+                        // restart in the same tab so Keycloak can complete with the live session.
+                        restarts += 1;
+                        let (next_state, next_verifier, next_url) = build_auth()?;
+                        state = next_state;
+                        verifier = next_verifier;
+                        redirect_browser(&mut stream, &next_url)?;
+                        continue;
+                    }
+                    Ok(Callback::Restart) => {
+                        *browser_callback = Some(stream);
+                        return Err(format!(
+                            "Browser authorization failed: {}",
+                            oauth_error_name(Some("temporarily_unavailable"))
+                        )
+                        .into());
+                    }
+                    Err(err) => {
+                        *browser_callback = Some(stream);
+                        return Err(err);
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20))
