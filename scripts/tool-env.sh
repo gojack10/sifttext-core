@@ -17,7 +17,7 @@ tool_env_apply() {
   fi
 }
 
-# Bend 2.0.27's native-code generation needs Clang 14+, not just a C compiler.
+# Bend 2.0.41's native-code generation needs Clang 14+, not just a C compiler.
 tool_env_verify_clang() {
   VERSION=$(clang --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 1); exit } }') || return 1
   MAJOR=${VERSION%%.*}

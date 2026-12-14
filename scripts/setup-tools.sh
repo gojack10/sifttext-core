@@ -7,19 +7,19 @@ platform_pins
 for tool in curl tar git cc shasum clang; do
   command -v "$tool" >/dev/null || { echo "Missing prerequisite: $tool (install with user approval)" >&2; exit 1; }
 done
-tool_env_verify_clang || { echo 'Bend 2.0.27 requires clang 14 or newer (install with user approval).' >&2; exit 1; }
+tool_env_verify_clang || { echo 'Bend 2.0.41 requires clang 14 or newer (install with user approval).' >&2; exit 1; }
 mkdir -p "$ROOT/.tools"
 # Never replace an existing tool directory, even if an interrupted setup left it invalid.
-if [ ! -e "$ROOT/.tools/bend-$PLATFORM" ]; then
+if [ ! -e "$ROOT/.tools/bend-$BEND_VERSION-$PLATFORM" ]; then
   STAGE=$(mktemp -d "$ROOT/.tools/acquire.XXXXXX")
   trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
   curl --fail --location --show-error --silent --proto '=https' --proto-redir '=https' \
-    "https://github.com/bendlang/bend/releases/download/v2.0.27/bend-2.0.27-$PLATFORM.tar.gz" -o "$STAGE/bend.tar.gz"
+    "https://github.com/bendlang/bend/releases/download/v$BEND_VERSION/bend-$BEND_VERSION-$PLATFORM.tar.gz" -o "$STAGE/bend.tar.gz"
   [ "$(tool_sha256 "$STAGE/bend.tar.gz")" = "$ARCHIVE_SHA256" ] || { echo 'Bend archive digest mismatch' >&2; exit 1; }
   tar -xzf "$STAGE/bend.tar.gz" -C "$STAGE"
   [ "$(tool_sha256 "$STAGE/bend/bin/bend")" = "$BEND_SHA256" ] || { echo 'Bend binary digest mismatch' >&2; exit 1; }
   rm "$STAGE/bend.tar.gz"
-  mv "$STAGE" "$ROOT/.tools/bend-$PLATFORM"
+  mv "$STAGE" "$ROOT/.tools/bend-$BEND_VERSION-$PLATFORM"
   trap - EXIT HUP INT TERM
 fi
 sh "$ROOT/scripts/bend-path.sh" >&2
