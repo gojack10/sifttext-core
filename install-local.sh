@@ -31,9 +31,6 @@ trap 'exit 1' 1 2 15
 cp -R Cargo.toml Cargo.lock build.rs install-local.sh README.md AGENTS.md .gitignore rust-toolchain.toml package.json integrations src laws scripts nodes trees "$prefix/"
 # Optional checked documentation belongs to the stamped source inventory too.
 if [ -d docs ]; then cp -R docs "$prefix/"; fi
-# /tmp-backed build symlinks are source outputs, not installed dependencies.
-mkdir "$prefix/build"
-cp -R build/. "$prefix/build/"
 cp target/debug/sifttext "$prefix/sifttext"
 "$prefix/sifttext" runtime-check >/dev/null
 "$prefix/sifttext" init "$home"

@@ -3,12 +3,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Return freed phase buffers to the OS before spawning another working set.
@@ -79,10 +77,7 @@ pub mod updates;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: usize = 1_048_576;
-const PROCESS_DEADLINE: Duration = Duration::from_secs(10);
-const MAX_POLICY_DEADLINE: Duration = Duration::from_secs(300);
-// Frozen Runtime.bend cannot see a suffix beyond this read boundary.
-const BACKEND_INPUT_BYTES: usize = 1_048_576;
+const BEND_NAT_MAX: u64 = (1u64 << 48) - 1;
 
 fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
@@ -723,70 +718,64 @@ fn graph_word_count(g: &Graph) -> Result<usize> {
     Ok(count)
 }
 
-fn policy_budget(nodes: usize, items: usize) -> Result<Duration> {
-    // The frozen evaluator repeatedly scans nodes for hierarchy/reference checks.
-    // Keep the small-request deadline; allow bounded quadratic work, not an
-    // untrusted wire-supplied timeout. Saturation is a time cap, not acceptance.
-    let micros = nodes
-        .checked_mul(items)
-        .and_then(|work| work.checked_mul(30))
-        .ok_or("policy deadline size overflow")?;
-    if nodes <= 256 {
-        return Ok(PROCESS_DEADLINE);
-    }
-    let budget = PROCESS_DEADLINE
-        .checked_add(Duration::from_micros(u64::try_from(micros)?))
-        .ok_or("policy deadline duration overflow")?;
-    Ok(budget.min(MAX_POLICY_DEADLINE))
+fn push_word(words: &mut Vec<u64>, value: usize) -> Result<()> {
+    let word = u64::try_from(value).map_err(|_| "graph size overflow")?;
+    require(word <= BEND_NAT_MAX, "graph word exceeds Bend immediate Nat limit")?;
+    words.push(word);
+    Ok(())
 }
 
-fn policy_deadline(graph: &Graph) -> Result<Duration> {
-    let mut items = graph
-        .nodes
-        .len()
-        .checked_add(graph.roots.len())
-        .ok_or("policy deadline size overflow")?;
-    for node in &graph.nodes {
-        items = items
-            .checked_add(node.children.len())
-            .and_then(|n| n.checked_add(node.refs.len()))
-            .ok_or("policy deadline size overflow")?;
+fn extend_graph_words(words: &mut Vec<u64>, g: &Graph) -> Result<()> {
+    push_word(words, g.assets)?;
+    push_word(words, g.roots.len())?;
+    for &root in &g.roots {
+        push_word(words, root)?;
     }
-    policy_budget(graph.nodes.len(), items)
-}
-
-fn graph_words(g: &Graph) -> Result<Vec<usize>> {
-    let mut v = reserved(graph_word_count(g)?)?;
-    v.extend([g.assets, g.roots.len()]);
-    v.extend(&g.roots);
-    v.push(g.nodes.len());
+    push_word(words, g.nodes.len())?;
     for n in &g.nodes {
-        v.extend([n.id, n.payload, n.children.len()]);
-        v.extend(&n.children);
-        v.push(n.refs.len());
-        for (t, r) in &n.refs {
-            v.extend([t, r]);
+        push_word(words, n.id)?;
+        push_word(words, n.payload)?;
+        push_word(words, n.children.len())?;
+        for &child in &n.children {
+            push_word(words, child)?;
+        }
+        push_word(words, n.refs.len())?;
+        for &(t, r) in &n.refs {
+            push_word(words, t)?;
+            push_word(words, r)?;
         }
     }
-    Ok(v)
+    Ok(())
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn require_helper(path: &Path, name: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = fs::symlink_metadata(path).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("cannot read {name} helper; run sh scripts/build.sh"),
-        )
-    })?;
+unsafe extern "C" {
+    fn sifttext_bend_eval(words: *const u64, len: usize) -> i32;
+}
+
+fn eval_bend_policy(words: &[u64]) -> Result<bool> {
     require(
-        meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
-        "invalid or non-executable policy helper; run sh scripts/build.sh",
-    )
+        words.iter().all(|&w| w <= BEND_NAT_MAX),
+        "graph word exceeds Bend immediate Nat limit",
+    )?;
+    let verdict = unsafe { sifttext_bend_eval(words.as_ptr(), words.len()) };
+    match verdict {
+        2 => Ok(true),
+        1 => Ok(false),
+        -2 => Err(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "graph policy memory reservation failed",
+        )
+        .into()),
+        _ => Err("malformed checked graph verdict".into()),
+    }
+}
+
+fn graph_policy_identity() -> &'static str {
+    env!("SIFTTEXT_GRAPH_POLICY_SHA256")
 }
 
 fn validation_code_identity() -> &'static str {
@@ -808,7 +797,6 @@ fn validation_code_identity() -> &'static str {
 }
 
 pub struct Policy {
-    executable: PathBuf,
     project: PathBuf,
 }
 
@@ -819,99 +807,63 @@ pub(crate) struct GraphEvaluation {
 }
 impl Policy {
     pub fn checked(project: &Path) -> Result<Self> {
-        let executable = project.join("build/graph-policy");
-        require_helper(&executable, "build/graph-policy")?;
+        let canonical = fs::canonicalize(project)?;
+        require(canonical.is_dir(), "invalid policy runtime directory")?;
         Ok(Self {
-            executable,
             project: project.to_path_buf(),
         })
     }
 
-    fn graph_policy_identity(&self) -> Result<Vec<u8>> {
-        let stamp = self.project.join("build/graph-policy.sha256");
-        match crate::read_regular(&stamp) {
-            Ok(bytes) => {
-                require(!bytes.is_empty(), "empty build stamp")?;
-                Ok(bytes)
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok(sha256(&crate::read_regular(&self.executable)?).into_bytes())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// Validator identity combining the policy home, compiled validation code,
-    /// and the Bend graph-policy helper digest.
+    /// and the compiled-in Bend graph policy digest.
     pub(crate) fn validation_identity(&self) -> Result<String> {
         let mut bytes = Vec::new();
         for value in [
             fs::canonicalize(&self.project)?
                 .as_os_str()
-                .as_encoded_bytes()
-                .to_vec(),
-            validation_code_identity().as_bytes().to_vec(),
-            self.graph_policy_identity()?,
+                .as_encoded_bytes(),
+            validation_code_identity().as_bytes(),
+            graph_policy_identity().as_bytes(),
         ] {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            bytes.extend(value);
+            bytes.extend_from_slice(value);
         }
         Ok(sha256(&bytes))
     }
 
-    fn call(&self, graph: &Graph) -> Result<String> {
-        require_helper(&self.executable, "build/graph-policy")?;
+    fn call_full(&self, graph: &Graph) -> Result<bool> {
         let count = graph_word_count(graph)?
-            .checked_add(4)
+            .checked_add(1)
             .ok_or("graph size overflow")?;
         let mut words = reserved(count)?;
-        words.extend([1, 0, 0, 0]);
-        words.extend(graph_words(graph)?);
-        let wire = wire_text(&words)?;
-        invoke_bounded_with_deadline(
-            &self.executable,
-            wire.as_bytes(),
-            "STG1 REJECT\n".len(),
-            policy_deadline(graph)?,
-        )
+        words.push(1);
+        extend_graph_words(&mut words, graph)?;
+        eval_bend_policy(&words)
     }
 
     pub(crate) fn graph_valid(&self, s: &Store) -> Result<bool> {
-        self.graph_valid_input(&encode_shape(s), &s.path, None)
-    }
-
-    pub(crate) fn graph_valid_input(
-        &self, graph: &Graph, cache_root: &Path, expected_identity: Option<&str>,
-    ) -> Result<bool> {
-        self.graph_evaluation(graph, cache_root, expected_identity, None)
+        self.graph_evaluation(&encode_shape(s), &s.path, None)
             .map(|result| result.valid)
     }
 
     pub(crate) fn graph_valid_git(
         &self, before: Option<&git_snapshot::GitView>, candidate: &git_snapshot::GitView,
-        cache_root: &Path, expected_identity: &str,
+        cache_root: &Path,
     ) -> Result<GraphEvaluation> {
-        self.graph_evaluation(&candidate.graph(), cache_root, Some(expected_identity),
+        self.graph_evaluation(&candidate.graph(), cache_root,
             before.map(|before| (before, candidate)))
     }
 
     fn graph_evaluation(
-        &self, graph: &Graph, cache_root: &Path, expected_identity: Option<&str>,
+        &self, graph: &Graph, cache_root: &Path,
         delta: Option<(&git_snapshot::GitView, &git_snapshot::GitView)>,
     ) -> Result<GraphEvaluation> {
         let started = Instant::now();
-        if let Some(expected) = expected_identity {
-            require(self.validation_identity()? == expected, "validated capture policy changed")?;
-        }
         // Graph truth depends on this predicate and proved normalization, not
         // unrelated documentation, SQL rendering, or the runtime's install path.
         let predicate = sha256(&[
-            self.graph_policy_identity()?,
-            include_bytes!("../laws/successor/validation/Shape.bend").to_vec(),
+            graph_policy_identity().as_bytes(),
+            include_bytes!("../laws/successor/validation/Shape.bend"),
         ].concat());
         let key = graph_validation_key(graph, &predicate);
         let directory = graph_cache_dir(cache_root).ok();
@@ -924,51 +876,28 @@ impl Policy {
             let base_key = graph_validation_key(&before.graph(), &predicate);
             if graph_cache_hit(directory, &base_key) {
                 let frontier = candidate.placement_frontier(before);
-                let mut words = reserved(graph_word_count(graph)?.checked_add(frontier.len())
-                    .and_then(|count| count.checked_add(2)).ok_or("graph size overflow")?)?;
-                words.extend([2, frontier.len()]);
-                words.extend(frontier);
-                let encoded = graph_words(graph)?;
-                // The former four one-digit header words add eight bytes.
-                // A shorter frontier header must not enlarge the input domain.
-                require(wire_byte_count(&encoded)?.checked_add(8)
-                    .is_some_and(|bytes| bytes <= BACKEND_INPUT_BYTES),
-                    "wire exceeds frozen backend input limit")?;
-                words.extend(encoded);
-                match wire_text(&words) {
-                    Ok(wire) => Some(wire),
-                    Err(error) if error.to_string() == "wire exceeds frozen backend input limit" => {
-                        reason = "delta framing exceeds the existing input domain; use the full law";
-                        None
-                    }
-                    Err(error) => return Err(error),
+                let count = graph_word_count(graph)?
+                    .checked_add(frontier.len())
+                    .and_then(|count| count.checked_add(2))
+                    .ok_or("graph size overflow")?;
+                let mut words = reserved(count)?;
+                words.push(2);
+                push_word(&mut words, frontier.len())?;
+                for id in frontier {
+                    push_word(&mut words, id)?;
                 }
+                extend_graph_words(&mut words, graph)?;
+                Some(words)
             } else { None }
         } else { None };
         let result = if hit {
             Ok(true)
+        } else if let Some(words) = delta_words {
+            mode = "delta_law";
+            reason = "native same-law base success and complete semantic placement frontier";
+            eval_bend_policy(&words)
         } else {
-            let incremental = delta_words.is_some();
-            let verdict = if let Some(wire) = delta_words {
-                mode = "delta_law";
-                reason = "native same-law base success and complete semantic placement frontier";
-                require_helper(&self.executable, "build/graph-policy")?;
-                invoke_bounded_with_deadline(&self.executable, wire.as_bytes(),
-                    "STGD1 PRESERVED\n".len(), policy_deadline(graph)?)
-            } else { self.call(graph) };
-            verdict
-                .map_err(|error| {
-                    if error.to_string() == "policy process output exceeds limit" {
-                        "malformed checked graph verdict".into()
-                    } else {
-                        error
-                    }
-                })
-                .and_then(|verdict| match (incremental, verdict.as_str()) {
-                    (false, "STG1 VALID\n") | (true, "STGD1 PRESERVED\n") => Ok(true),
-                    (false, "STG1 REJECT\n") | (true, "STGD1 REJECT\n") => Ok(false),
-                    _ => Err("malformed checked graph verdict".into()),
-                })
+            self.call_full(graph)
         };
         let recorded = !hit && matches!(result, Ok(true)) && directory.as_ref().is_some_and(|directory| {
             graph_cache_record(directory, &key).is_ok()
@@ -983,154 +912,4 @@ impl Policy {
         }
         result.map(|valid| GraphEvaluation { valid, mode, reason })
     }
-}
-
-fn wire_byte_count(words: &[usize]) -> Result<usize> {
-    Ok(words
-        .iter()
-        .try_fold(0usize, |sum, word| {
-            sum.checked_add(word.checked_ilog10().unwrap_or(0) as usize + 2)
-                .ok_or("graph size overflow")
-        })?
-        .saturating_sub(1))
-}
-
-fn wire_text(words: &[usize]) -> Result<String> {
-    let bytes = wire_byte_count(words)?;
-    require(
-        bytes <= BACKEND_INPUT_BYTES,
-        "wire exceeds frozen backend input limit",
-    )?;
-    let mut wire = String::new();
-    wire.try_reserve_exact(bytes)?;
-    for (i, word) in words.iter().enumerate() {
-        if i != 0 {
-            wire.push(' ');
-        }
-        use std::fmt::Write;
-        write!(wire, "{word}")?;
-    }
-    Ok(wire)
-}
-
-fn process_output(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
-    let end = limit
-        .checked_add(1)
-        .ok_or_else(|| std::io::Error::other("output size overflow"))?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 8192];
-    while bytes.len() < end {
-        let remaining = (end - bytes.len()).min(chunk.len());
-        let n = match pipe.read(&mut chunk[..remaining]) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if n == 0 {
-            return Ok(bytes);
-        }
-        bytes.try_reserve(n).map_err(std::io::Error::other)?;
-        bytes.extend_from_slice(&chunk[..n]);
-        if bytes.len() > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "policy process output exceeds limit",
-            ));
-        }
-    }
-    unreachable!()
-}
-
-fn invoke_bounded_with_deadline(
-    executable: &Path,
-    input: &[u8],
-    stdout_bytes: usize,
-    budget: Duration,
-) -> Result<String> {
-    require(
-        input.len() <= BACKEND_INPUT_BYTES,
-        "wire exceeds frozen backend input limit",
-    )?;
-    stdout_bytes.checked_add(1).ok_or("output size overflow")?;
-    require(
-        !budget.is_zero() && budget <= MAX_POLICY_DEADLINE,
-        "policy deadline exceeds resource budget",
-    )?;
-    let operation = scratch::Directory::new()?;
-    let mut file = tempfile::NamedTempFile::new_in(operation.path())?;
-    file.write_all(input)?;
-    file.flush()?;
-    let mut child = Command::new(executable)
-        .env("SIFTTEXT_WIRE", file.path())
-        .args(["--threads", "1", "--gpu", "off"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or("missing stdout")?;
-    let stderr = child.stderr.take().ok_or("missing stderr")?;
-    let (tx, rx) = mpsc::channel();
-    for (tag, pipe, limit) in [
-        (0, Box::new(stdout) as Box<dyn Read + Send>, stdout_bytes),
-        (1, Box::new(stderr) as Box<dyn Read + Send>, 0),
-    ] {
-        let tx = tx.clone();
-        if let Err(error) = thread::Builder::new().spawn(move || {
-            let _ = tx.send((tag, process_output(pipe, limit)));
-        }) {
-            let _ = child.kill();
-            child.wait()?;
-            return Err(error.into());
-        }
-    }
-    drop(tx);
-    let result = (|| -> Result<String> {
-        let deadline = Instant::now() + budget;
-        let mut status = None;
-        let mut output = [None, None];
-        loop {
-            if status.is_none() {
-                status = child.try_wait()?;
-            }
-            while let Ok((tag, bytes)) = rx.try_recv() {
-                output[tag] = Some(match bytes {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        // Closing rejected stdout can cause SIGPIPE; keep its initiating refusal.
-                        if tag == 0 && error.kind() == std::io::ErrorKind::InvalidData {
-                            return Err("policy process output exceeds limit".into());
-                        }
-                        thread::sleep(Duration::from_millis(1));
-                        if let Some(status) = child.try_wait()? {
-                            require(status.success(), "policy process exited nonzero")?;
-                        }
-                        if error.kind() == std::io::ErrorKind::InvalidData {
-                            return Err(if tag == 1 {
-                                "unexpected policy stderr"
-                            } else {
-                                "policy process output exceeds limit"
-                            }
-                            .into());
-                        }
-                        return Err(error.into());
-                    }
-                });
-            }
-            if let Some(status) = status
-                && output[0].is_some()
-                && output[1].is_some()
-            {
-                require(status.success(), "policy process exited nonzero")?;
-                return Ok(std::str::from_utf8(&output[0].take().unwrap())?.to_owned());
-            }
-            if Instant::now() >= deadline {
-                return Err("policy process timed out".into());
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        child.wait()?;
-    }
-    result
 }

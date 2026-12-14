@@ -14,6 +14,7 @@ KB=$(git rev-parse HEAD:nodes HEAD:trees | shasum -a 256 | cut -d ' ' -f 1)
 [ -z "$(git status --porcelain --untracked-files=all)" ] || { echo 'Release source must be committed and clean.' >&2; exit 1; }
 node scripts/check-published-kb.mjs HEAD
 sh scripts/build.sh --release
+BEND=$(sh scripts/bend-path.sh)
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 mkdir -p "$STAGE/package"
@@ -21,11 +22,11 @@ for name in Cargo.toml Cargo.lock build.rs README.md AGENTS.md .gitignore rust-t
   [ ! -e "$name" ] || cp -R "$name" "$STAGE/package/$name"
 done
 mkdir "$STAGE/package/build"
-for name in graph-policy graph-policy.sha256; do cp "build/$name" "$STAGE/package/build/$name"; done
-# Released updaters check candidate.sha256 and the retired helpers' hashes with
-# their linked Policy after starting the incoming runtime. Current runtimes do
-# not read or execute them. Generate them from the staged package so already-
-# installed older updaters can still update cleanly.
+# Already-installed older updaters verify candidate.sha256 and helper digests
+# and invoke build/graph-policy when applying KB updates. Current runtimes link
+# the Bend graph policy in-process and never read or execute these files.
+"$BEND" laws/successor/ValidationRuntime.bend -o "$STAGE/package/build/graph-policy"
+(cd "$STAGE/package" && shasum -a 256 build/graph-policy > build/graph-policy.sha256)
 (
   cd "$STAGE/package"
   {

@@ -735,16 +735,7 @@ fn check(
     }
     drop(states);
     drop(transitions);
-    let policy_identity = report.observe("policy_identity", policy_identity)?;
-    report.observe(
-        "policy_identity",
-        policy.validation_identity().and_then(|identity| {
-            require(
-                identity == policy_identity,
-                "validated capture policy changed",
-            )
-        }),
-    )?;
+    report.observe("policy_identity", policy_identity)?;
     if let Err(error) = candidate.unchanged_all() {
         report.reject(None, "source_changed_before_accept", CANDIDATE_RULE, None);
         report.status = "stale";
@@ -810,7 +801,7 @@ fn check_git(
     // reference scans during catch-up. Authored submissions keep their delta path.
     let graph_base = matches!(validation, GitValidation::Standard).then_some(before);
     let graph = report.observe("graph_policy", policy.graph_valid_git(
-        graph_base, candidate, &reader.repo, &identity,
+        graph_base, candidate, &reader.repo,
     ))?;
     report.graph.mode = graph.mode;
     report.graph.reason = match (graph.mode, validation) {
@@ -898,8 +889,6 @@ fn check_git(
             if report.rows.len() == start { report.reject(None, "status_transition_or_reason", STATUS_RULE, None); }
         }
     }
-    let final_identity = report.observe("policy_identity", policy.validation_identity())?;
-    report.observe("policy_identity", require(final_identity == identity, "validated capture policy changed"))?;
     // Caller still binds the exact tree and performs the conditional Git advance.
     // An immutable content identity is never permission to skip filesystem safety
     // at that caller's checkout/cleanup boundary.
