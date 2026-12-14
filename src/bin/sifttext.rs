@@ -286,7 +286,7 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
         };
         sifttext_file_graph::node_links::prepare(&path)?;
         let instructions = local::instructions(&policy, &path)?;
-        println!("{}", onboarding::render(&path, &instructions)?);
+        println!("{}", onboarding::render(&policy, &path, &instructions)?);
         return Ok(());
     }
     let output = match args.as_slice() {
@@ -894,7 +894,8 @@ fn clone_source_at(repository: &str, revision: &str) -> Result<PathBuf> {
         .prefix("sifttext-source-")
         .tempdir()?;
     let path = checkout.path();
-    let clone = Command::new("git")
+    let mut clone_cmd = Command::new("git");
+    clone_cmd
         .args([
             "clone",
             "--quiet",
@@ -903,8 +904,13 @@ fn clone_source_at(repository: &str, revision: &str) -> Result<PathBuf> {
             repository,
         ])
         .arg(path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let clone = sifttext_file_graph::git::run_bounded(
+        clone_cmd,
+        None,
+        std::time::Duration::from_secs(120),
+        sifttext_file_graph::git::DEFAULT_OUTPUT_CAP,
+    )?;
     if !clone.status.success() {
         return Err(format!(
             "source clone failed: {}",
@@ -913,10 +919,16 @@ fn clone_source_at(repository: &str, revision: &str) -> Result<PathBuf> {
         .into());
     }
     let path_arg = path.to_str().ok_or("source path is not UTF-8")?;
-    let result = Command::new("git")
+    let mut checkout_cmd = Command::new("git");
+    checkout_cmd
         .args(["-C", path_arg, "checkout", "--quiet", "--detach", revision])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let result = sifttext_file_graph::git::run_bounded(
+        checkout_cmd,
+        None,
+        std::time::Duration::from_secs(120),
+        sifttext_file_graph::git::DEFAULT_OUTPUT_CAP,
+    )?;
     if !result.status.success() {
         return Err(format!(
             "source revision unavailable: {}",
@@ -924,10 +936,8 @@ fn clone_source_at(repository: &str, revision: &str) -> Result<PathBuf> {
         )
         .into());
     }
-    let actual = Command::new("git")
-        .args(["-C", path_arg, "rev-parse", "HEAD"])
-        .output()?;
-    if !actual.status.success() || String::from_utf8_lossy(&actual.stdout).trim() != revision {
+    let actual = sifttext_file_graph::git::output(path, &["rev-parse", "HEAD"])?;
+    if actual != revision {
         return Err("source checkout revision mismatch".into());
     }
     Ok(checkout.keep())

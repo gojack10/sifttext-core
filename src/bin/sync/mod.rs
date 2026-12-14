@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const ENDPOINT: &str = account::WORKSPACE_ORIGIN;
@@ -96,41 +96,8 @@ struct Store {
 }
 
 fn git_command(home: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
-    command
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(home)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "merge.autoStash=false",
-            "-c",
-            "rerere.enabled=false",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
-        ])
-        .args(args)
-        .stdin(Stdio::null());
+    let mut command = sifttext_file_graph::git::command(home, args);
+    command.stdin(Stdio::null());
     command
 }
 fn git(home: &Path, args: &[&str]) -> Result<String> {
@@ -144,13 +111,13 @@ fn git(home: &Path, args: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8(output.stdout)?.trim().into())
 }
-fn command_input(mut command: Command, input: &[u8]) -> Result<Vec<u8>> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(input)?;
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    command.stdin(file);
-    let output = bounded(command)?;
+fn command_input(command: Command, input: &[u8]) -> Result<Vec<u8>> {
+    let output = sifttext_file_graph::git::run_bounded(
+        command,
+        Some(input),
+        sifttext_file_graph::git::budget()?,
+        sifttext_file_graph::git::SYNC_OUTPUT_CAP,
+    )?;
     if !output.status.success() {
         return Err("native Git publication operation failed; histories retained".into());
     }
@@ -159,85 +126,13 @@ fn command_input(mut command: Command, input: &[u8]) -> Result<Vec<u8>> {
 fn git_input(home: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     command_input(git_command(home, args), input)
 }
-// Bounded process output and lifetime. Kill the
-// complete helper group on overflow/timeout; never leave a pack helper running.
-fn bounded(mut command: Command) -> Result<std::process::Output> {
-    use std::os::unix::process::CommandExt;
-    const CAP: usize = 64 * 1024 * 1024;
-    let mut child = command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let group = child.id() as libc::pid_t;
-    let pipes: [Box<dyn Read + Send>; 2] = [
-        Box::new(child.stdout.take().ok_or("missing Git stdout")?),
-        Box::new(child.stderr.take().ok_or("missing Git stderr")?),
-    ];
-    let (tx, rx) = std::sync::mpsc::channel();
-    let readers: Vec<_> = pipes
-        .into_iter()
-        .enumerate()
-        .map(|(tag, pipe)| {
-            let tx = tx.clone();
-            thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let result = pipe
-                    .take((CAP + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map(|_| bytes);
-                let _ = tx.send((tag, result));
-            })
-        })
-        .collect();
-    drop(tx);
-    let start = Instant::now();
-    let mut bytes = [Vec::new(), Vec::new()];
-    let mut received = 0;
-    let result = (|| -> Result<std::process::Output> {
-        loop {
-            while let Ok((tag, result)) = rx.try_recv() {
-                received += 1;
-                bytes[tag] = result?;
-                if bytes.iter().map(Vec::len).sum::<usize>() > CAP {
-                    return Err("Git output resource limit".into());
-                }
-            }
-            if received == 2 {
-                if let Some(status) = child.try_wait()? {
-                    let [stdout, stderr] = std::mem::take(&mut bytes);
-                    return Ok(std::process::Output {
-                        status,
-                        stdout,
-                        stderr,
-                    });
-                }
-            }
-            if start.elapsed() >= Duration::from_secs(30) {
-                return Err("Git helper timeout".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    })();
-    if result.is_err() {
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
-        }
-        let _ = child.wait();
-    }
-    let drain = Instant::now();
-    while received < 2 && drain.elapsed() < Duration::from_secs(1) {
-        if rx.recv_timeout(Duration::from_millis(10)).is_ok() {
-            received += 1;
-        }
-    }
-    if received != 2 {
-        return Err("Git termination unconfirmed; preserve sync custody".into());
-    }
-    for reader in readers {
-        let _ = reader.join();
-    }
-    result
+fn bounded(command: Command) -> Result<std::process::Output> {
+    sifttext_file_graph::git::run_bounded(
+        command,
+        None,
+        sifttext_file_graph::git::budget()?,
+        sifttext_file_graph::git::SYNC_OUTPUT_CAP,
+    )
 }
 fn oid(value: &str) -> Result<&str> {
     if ![40, 64].contains(&value.len())
@@ -608,89 +503,12 @@ fn enrollment_home(home: &Path) -> Result<()> {
     if fs::read(home.join(".gitignore"))? != IGNORE {
         return Err("not an initialized local knowledge home".into());
     }
-    let dotgit = home.join(".git");
-    for name in [
-        "HEAD",
-        "config",
-        "config.worktree",
-        "index",
-        "packed-refs",
-        "refs/heads/main",
-    ] {
-        if let Ok(meta) = fs::symlink_metadata(dotgit.join(name)) {
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err("unsafe reader Git file".into());
-            }
-        }
-    }
-    for name in ["refs", "refs/heads"] {
-        if let Ok(meta) = fs::symlink_metadata(dotgit.join(name)) {
-            if !meta.is_dir() {
-                return Err("unsafe reader Git directory".into());
-            }
-        }
-    }
-    for name in [
-        "objects/info/alternates",
-        "shallow",
-        "commondir",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "info/sparse-checkout",
-    ] {
-        if !fs::symlink_metadata(dotgit.join(name))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err("unfinished, indirect or sparse knowledge reader".into());
-        }
-    }
-    if fs::read(dotgit.join("HEAD"))?.starts_with(b"ref:")
-        || !git(
-            home,
-            &["for-each-ref", "--format=%(symref)", "refs/heads/main"],
-        )?
-        .is_empty()
-        || git(home, &["worktree", "list", "--porcelain"])?
-            .lines()
-            .any(|s| s == "branch refs/heads/main")
-    {
+    if fs::read(home.join(".git/HEAD"))?.starts_with(b"ref:") {
         return Err(
             "knowledge home must be detached; accepted main must not be checked out".into(),
         );
     }
-    if !git(home, &["ls-files", "-v"])?
-        .lines()
-        .all(|s| s.starts_with("H "))
-        || !git(
-            home,
-            &[
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )?
-        .is_empty()
-    {
-        return Err(
-            "knowledge reader is dirty or has hidden/sparse edits; preserve files before enrolling"
-                .into(),
-        );
-    }
-    git(
-        home,
-        &[
-            "diff",
-            "--exit-code",
-            "--no-ext-diff",
-            "--no-textconv",
-            "HEAD",
-            "--",
-        ],
-    )?;
+    head(home)?;
     Ok(())
 }
 fn upload(

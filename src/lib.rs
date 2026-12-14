@@ -5,7 +5,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    thread,
     time::Instant,
 };
 
@@ -41,9 +40,11 @@ pub mod checked_publication;
 mod checked_publication_attribution;
 pub mod claude_chat;
 pub mod openai_cloud_thread;
+pub mod git;
 pub(crate) mod git_snapshot;
 pub mod hosted_checks;
 pub mod hosted_drafter;
+pub(crate) mod http;
 pub mod node_links;
 pub(crate) mod source_version;
 pub mod index;

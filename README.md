@@ -103,19 +103,6 @@ To upgrade a healthy managed installation, use `sifttext update` within your upd
 
 Continue local work during a blocked knowledge merge while your agent reconciles the retained private worktree within your permission.
 
-## Ordinary Git compatibility
-
-For large homes, `scripts/git-acceleration.sh`
-can reduce warm status work using Git's built-in monitor and untracked cache.
-It is opt-in, repository-local, capability/filesystem gated, and currently
-qualified only on local internal macOS APFS. Initialization does not enable it;
-setup and re-prime deliberately allow an index write without staging user files.
-During a cold SiftText index build, an already enabled and running built-in
-monitor can save its checkpoint in the first status pass. The final status
-pass can reuse it with optional writes disabled. If the monitor is stopped,
-SiftText scans the worktree directly. This setting does not affect
-Core's isolated checked-publication helpers.
-
 ## Recover an incomplete save
 
 An `accepted_incomplete` receipt means accepted main contains the save, but reader advancement or completed-draft cleanup remains unfinished.

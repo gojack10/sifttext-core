@@ -7,7 +7,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -152,12 +151,6 @@ fn project_body(row: &Value) -> Result<String> {
         })?
         .body,
     )
-}
-
-type Identity = (u64, u64, i64, i64);
-fn identity(path: &Path) -> Result<Identity> {
-    let m = fs::symlink_metadata(path)?;
-    Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 /// Prepare a working view during creation, installation or an explicit index operation.

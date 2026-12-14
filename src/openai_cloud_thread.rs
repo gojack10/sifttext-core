@@ -18,17 +18,16 @@ use serde_json::{Value, json};
 use std::{
     fmt,
     fs::OpenOptions,
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const DEFAULT_ORIGIN: &str = "https://codex-cloud-backend.chatgpt.com";
 const CLOUD_ORIGINATORS: &[&str] = &["codex_work_web", "codex_work_mobile"];
 /// Cap single HTTP replies to match the 128 MiB trial-chat upload ceiling.
-const REPLY_LIMIT: &str = "134217728";
+const REPLY_LIMIT: u64 = 134_217_728;
 const MAX_TURN_PAGES: usize = 100;
 const MAX_ITEM_PAGES: usize = 200;
 
@@ -258,18 +257,6 @@ pub fn load_sign_in() -> std::result::Result<SignIn, FetchError> {
     parse_auth_json(&value, CredentialSource::CodexFile(codex_path))
 }
 
-fn quoted(value: &str) -> std::result::Result<String, FetchError> {
-    if value.chars().any(char::is_control) {
-        return Err(FetchError::Transient(
-            "invalid control character in OpenAI cloud request".into(),
-        ));
-    }
-    Ok(format!(
-        "\"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
-}
-
 fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -290,81 +277,45 @@ fn get(sign_in: &SignIn, path_and_query: &str) -> std::result::Result<Value, Fet
     } else {
         "=https"
     };
-    let config = format!(
-        "url = {}\nheader = {}\nheader = {}\nheader = \"X-OpenAI-Product-Sku: codex\"\nheader = \"Accept: application/json\"\nuser-agent = \"curl/8.7.1\"\n",
-        quoted(&url)?,
-        quoted(&format!("Authorization: Bearer {}", sign_in.access_token))?,
-        quoted(&format!("ChatGPT-Account-Id: {}", sign_in.account_id))?,
-    );
-    let mut child = Command::new("curl")
-        .args([
-            "-q",
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "90",
-            "--max-filesize",
-            REPLY_LIMIT,
-            "--proto",
-            proto,
-            "--write-out",
-            "\n%{http_code}",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| {
-            FetchError::Transient(
-                "fetching OpenAI cloud threads requires curl (an installer prerequisite)".into(),
-            )
-        })?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or_else(|| FetchError::Transient("missing curl stdin".into()))?
-        .write_all(config.as_bytes());
-    let output = child
-        .wait_with_output()
-        .map_err(|e| FetchError::Transient(format!("curl execution failed: {e}")))?;
-    sent.map_err(|e| FetchError::Transient(format!("failed sending request config: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix("curl: ("))
-            .map_or_else(
-                || format!("curl {}", output.status),
-                |line| format!("curl ({line}"),
-            );
-        return Err(FetchError::Transient(format!(
-            "OpenAI cloud backend could not be reached ({detail})"
-        )));
-    }
-    let mut reply = output.stdout;
-    let end = reply
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .ok_or_else(|| FetchError::Transient("missing HTTP status from OpenAI cloud backend".into()))?;
-    let status: u16 = std::str::from_utf8(&reply[end + 1..])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| FetchError::Transient("invalid HTTP status from OpenAI cloud backend".into()))?;
-    reply.truncate(end);
-    match status {
-        200 => serde_json::from_slice(&reply).map_err(|_| {
+    let request = crate::http::Request {
+        url: &url,
+        method: None,
+        unix_socket: None,
+        headers: vec![
+            format!("Authorization: Bearer {}", sign_in.access_token),
+            format!("ChatGPT-Account-Id: {}", sign_in.account_id),
+            "X-OpenAI-Product-Sku: codex".into(),
+            "Accept: application/json".into(),
+        ],
+        user_agent: Some("curl/8.7.1"),
+        body: None,
+        inline_body_limit: 0,
+        connect_timeout_secs: 10,
+        max_time_secs: Some(90.0),
+        stall_seconds: None,
+        max_filesize: REPLY_LIMIT,
+        proto,
+        follow_https_redirects: false,
+    };
+    let reply = crate::http::send(
+        &request,
+        "fetching OpenAI cloud threads requires curl (an installer prerequisite)",
+    )
+    .map_err(|error| match error {
+        crate::http::HttpError::Transport(detail) => {
+            FetchError::Transient(format!("OpenAI cloud backend could not be reached ({detail})"))
+        }
+        other => FetchError::Transient(other.to_string()),
+    })?;
+    match reply.status {
+        200 => serde_json::from_slice(&reply.body).map_err(|_| {
             FetchError::Transient("OpenAI cloud backend returned non-JSON response".into())
         }),
         401 | 403 => Err(FetchError::CredentialsExpired(SIGN_IN_EXPIRED.into())),
         404 => Err(FetchError::NotFound(
             "Cloud thread was not found under the local ChatGPT account.".into(),
         )),
-        _ => Err(FetchError::Transient(format!(
+        status => Err(FetchError::Transient(format!(
             "OpenAI cloud backend answered HTTP {status}"
         ))),
     }

@@ -479,31 +479,30 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 fn download(url: &str, path: &Path, limit: u64) -> Result<()> {
-    let output = Command::new("curl")
-        .args([
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "3",
-            "--max-time",
-            "60",
-            "--max-filesize",
-            &limit.to_string(),
-            "--output",
-        ])
-        .arg(path)
-        .arg(url)
-        .output()?;
-    require(
-        output.status.success(),
-        "Could not download the official release. Check your internet connection, then retry `sifttext update`. Your current installation and local work remain available.",
-    )?;
+    let request = crate::http::Request {
+        url,
+        method: None,
+        unix_socket: None,
+        headers: Vec::new(),
+        user_agent: None,
+        body: None,
+        inline_body_limit: 0,
+        connect_timeout_secs: 3,
+        max_time_secs: Some(60.0),
+        stall_seconds: None,
+        max_filesize: limit,
+        proto: "=https",
+        follow_https_redirects: true,
+    };
+    crate::http::download(
+        &request,
+        path,
+        false,
+        "updates require curl (an installer prerequisite)",
+    )
+    .map_err(|_| {
+        "Could not download the official release. Check your internet connection, then retry `sifttext update`. Your current installation and local work remain available."
+    })?;
     require(
         fs::metadata(path)?.len() <= limit,
         "oversized release download",

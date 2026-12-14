@@ -15,7 +15,6 @@
 use crate::{Result, require};
 use serde_json::{Value, json};
 use std::{
-    io::Write,
     path::PathBuf,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -25,7 +24,7 @@ const API: &str = "https://api.anthropic.com";
 const KEYCHAIN_ITEM: &str = "Claude Code-credentials";
 const PAGE: usize = 500;
 /// The trial accepts 128 MiB per chat, so no single reply needs to be larger.
-const REPLY_LIMIT: &str = "134217728";
+const REPLY_LIMIT: u64 = 134_217_728;
 
 const NOT_SIGNED_IN: &str = "No Claude Code sign-in was found on this computer, so the linked chat cannot be read. The Claude desktop app's Code tab does not leave one. Sign in once with the Claude Code command line (`claude auth login`), using the Claude account that owns the chat, then retry.";
 const SIGN_IN_EXPIRED: &str = "Claude Code's sign-in on this computer has expired. Open Claude Code so it renews the sign-in, then retry.";
@@ -105,52 +104,47 @@ fn sign_in() -> Result<SignIn> {
     Ok(SignIn { token: token.to_owned(), organization: organization.to_owned() })
 }
 
-fn quoted(value: &str) -> Result<String> {
-    require(!value.chars().any(char::is_control), "invalid control character in Claude request")?;
-    Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
 /// One GET. The sign-in travels to curl over stdin, never in its arguments.
 fn get(sign_in: &SignIn, path: &str) -> Result<Value> {
-    let config = format!(
-        "url = {}\nheader = {}\nheader = {}\n",
-        quoted(&format!("{API}{path}"))?,
-        quoted(&format!("Authorization: Bearer {}", sign_in.token))?,
-        quoted(&format!("x-organization-uuid: {}", sign_in.organization))?,
-    );
-    let mut child = Command::new("curl")
-        .args([
-            "-q", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120",
-            "--max-filesize", REPLY_LIMIT, "--proto", "=https",
-            "--header", "anthropic-version: 2023-06-01",
-            "--header", "anthropic-beta: ccr-byoc-2025-07-29",
-            "--header", "accept: application/json",
-            "--write-out", "\n%{http_code}", "--config", "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "reading a linked chat requires curl (an installer prerequisite)")?;
-    let sent = child.stdin.take().ok_or("missing HTTP input")?.write_all(config.as_bytes());
-    let output = child.wait_with_output()?;
-    sent?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().rev().find_map(|line| line.strip_prefix("curl: ("))
-            .map_or_else(|| format!("curl {}", output.status), |line| format!("curl ({line}"));
-        return Err(format!("Claude could not be reached ({detail}); check your connection and try again").into());
-    }
-    let mut reply = output.stdout;
-    let end = reply.iter().rposition(|&byte| byte == b'\n').ok_or("missing HTTP status")?;
-    let status: u16 = std::str::from_utf8(&reply[end + 1..])?.parse()?;
-    reply.truncate(end);
-    match status {
-        200 => serde_json::from_slice(&reply)
+    let url = format!("{API}{path}");
+    let request = crate::http::Request {
+        url: &url,
+        method: None,
+        unix_socket: None,
+        headers: vec![
+            format!("Authorization: Bearer {}", sign_in.token),
+            format!("x-organization-uuid: {}", sign_in.organization),
+            "anthropic-version: 2023-06-01".into(),
+            "anthropic-beta: ccr-byoc-2025-07-29".into(),
+            "accept: application/json".into(),
+        ],
+        user_agent: None,
+        body: None,
+        inline_body_limit: 0,
+        connect_timeout_secs: 5,
+        max_time_secs: Some(120.0),
+        stall_seconds: None,
+        max_filesize: REPLY_LIMIT,
+        proto: "=https",
+        follow_https_redirects: false,
+    };
+    let reply = crate::http::send(
+        &request,
+        "reading a linked chat requires curl (an installer prerequisite)",
+    )
+    .map_err(|error| match error {
+        crate::http::HttpError::Transport(detail) => format!(
+            "Claude could not be reached ({detail}); check your connection and try again"
+        )
+        .into(),
+        other => Box::new(other) as Box<dyn std::error::Error>,
+    })?;
+    match reply.status {
+        200 => serde_json::from_slice(&reply.body)
             .map_err(|_| "Claude returned a reply that is not JSON; the chat was not read".into()),
         401 | 403 => Err(SIGN_IN_EXPIRED.into()),
         404 => Err(CHAT_NOT_FOUND.into()),
-        _ => Err(format!("Claude answered HTTP {status}; the chat was not read").into()),
+        status => Err(format!("Claude answered HTTP {status}; the chat was not read").into()),
     }
 }
 

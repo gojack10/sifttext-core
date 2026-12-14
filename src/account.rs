@@ -268,16 +268,6 @@ fn form(values: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-fn config_string(value: &str) -> Result<String> {
-    if value.chars().any(char::is_control) {
-        return Err("invalid control character in authentication request".into());
-    }
-    Ok(format!(
-        "\"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
-}
-
 pub fn http(
     origin: &str,
     path: &str,
@@ -339,7 +329,14 @@ impl std::fmt::Display for TransportFailure {
 impl std::error::Error for TransportFailure {}
 
 /// A deadline-bound request also ends once no data has moved for this many seconds.
-const STALL_SECONDS: &str = "8";
+const STALL_SECONDS: u64 = 8;
+
+fn map_http_error(error: crate::http::HttpError) -> Box<dyn std::error::Error> {
+    match error {
+        crate::http::HttpError::Transport(detail) => Box::new(TransportFailure(detail)),
+        other => Box::new(other),
+    }
+}
 
 fn http_response(
     origin: &str,
@@ -366,122 +363,63 @@ fn http_response_with_headers(
     if !matches!(method, "GET" | "POST" | "DELETE") {
         return Err("unsupported Platform HTTP method".into());
     }
-    let socket = std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET");
-    let mut config = format!(
-        "url = {}\nrequest = {}\n",
-        config_string(&format!("{}{path}", if socket.is_some() { "http://localhost" } else { origin }))?,
-        config_string(method)?,
-    );
+    let socket = std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET").map(PathBuf::from);
     if let Some(socket) = &socket {
-        let socket = PathBuf::from(socket);
         crate::require(socket.is_absolute(), "absolute managed account socket required")?;
-        config.push_str(&format!("unix-socket = {}\nproxy = \"\"\n",
-            config_string(socket.to_str().ok_or("invalid account socket path")?)?));
     }
-    if let Some(token) = bearer.filter(|_| socket.is_none()) {
-        config.push_str(&format!(
-            "header = {}\n",
-            config_string(&format!("Authorization: Bearer {token}"))?
-        ));
-    }
+    let mut headers = Vec::new();
     if socket.is_none() {
+        if let Some(token) = bearer {
+            headers.push(format!("Authorization: Bearer {token}"));
+        }
         for (name, val) in extra_headers {
-            config.push_str(&format!(
-                "header = {}\n",
-                config_string(&format!("{name}: {val}"))?
-            ));
+            headers.push(format!("{name}: {val}"));
         }
     }
     if let Some(key) = idempotency_key {
-        crate::require(!key.is_empty() && key.len() <= 128
-            && key.bytes().all(|b| (b' '..=b'~').contains(&b)),
-            "invalid checkout request key")?;
-        config.push_str(&format!("header = {}\n",
-            config_string(&format!("Idempotency-Key: {key}"))?));
+        crate::require(
+            !key.is_empty()
+                && key.len() <= 128
+                && key.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "invalid checkout request key",
+        )?;
+        headers.push(format!("Idempotency-Key: {key}"));
     }
-    let mut request_body = None;
-    if let Some((content_type, data)) = body {
-        config.push_str(&format!("header = {}\n",
-            config_string(&format!("Content-Type: {content_type}"))?));
-        if content_type == "application/octet-stream" || data.len() > CHECK_REQUEST_LIMIT {
-            // Raw transcripts contain newlines and must travel as exact bytes, not config text.
-            // curl limits a physical config line to 10 MiB. Selected sync
-            // bodies can be larger; keep them in an owner-only temporary file
-            // for this request, while authorization stays off argv and disk.
-            let mut file = tempfile::Builder::new().prefix("sifttext-http-").tempfile()?;
-            file.write_all(data.as_bytes())?;
-            config.push_str(&format!("data-binary = {}\n",
-                config_string(&format!("@{}", file.path().to_str().ok_or("invalid HTTP body path")?))?));
-            request_body = Some(file);
-        } else {
-            config.push_str(&format!("data = {}\n", config_string(data)?));
-        }
-    }
-    let max_time = match deadline {
-        Some(deadline) => format!("{:.1}",
-            deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0)),
-        None => (if path == "/api/checks" {
-            "600"
-        } else if path == "/api/checks/trial-chats" || path.starts_with("/api/drafter/") {
-            "180"
-        } else {
-            "20"
-        })
-        .to_owned(),
+    let max_time_secs = match deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            .max(1.0),
+        None if path == "/api/checks" => 600.0,
+        None if path == "/api/checks/trial-chats" || path.starts_with("/api/drafter/") => 180.0,
+        None => 20.0,
     };
-    let mut command = Command::new("curl");
-    command.args([
-            "-q",
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            &max_time,
-            "--max-filesize",
-            if path.starts_with("/sync/v1/") || path.starts_with("/api/drafter/") {
-                "46137344"
-            } else {
-                "1048576"
-            },
-            "--proto",
-            "=http,https",
-            "--write-out",
-            "\n%{http_code}",
-        ]);
-    if deadline.is_some() {
-        command.args(["--speed-limit", "1", "--speed-time", STALL_SECONDS]);
-    }
-    let mut child = command
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "authentication requires curl (an installer prerequisite)")?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or("missing HTTP input")?
-        .write_all(config.as_bytes());
-    let output = child.wait_with_output()?;
-    drop(request_body);
-    sent?;
-    if !output.status.success() {
-        // Only curl's final error line: config warnings never reach the caller.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().rev().find_map(|line| line.strip_prefix("curl: ("))
-            .map_or_else(|| format!("curl {}", output.status), |line| format!("curl ({line}"));
-        return Err(TransportFailure(detail).into());
-    }
-    let mut response = output.stdout;
-    let body_end = response
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .ok_or("missing HTTP status")?;
-    let status = std::str::from_utf8(&response[body_end + 1..])?.parse()?;
-    response.truncate(body_end);
-    Ok((status, response))
+    let url = format!("{}{path}", if socket.is_some() { "http://localhost" } else { origin });
+    let request = crate::http::Request {
+        url: &url,
+        method: Some(method),
+        unix_socket: socket.as_deref(),
+        headers,
+        user_agent: None,
+        body,
+        inline_body_limit: CHECK_REQUEST_LIMIT,
+        connect_timeout_secs: 5,
+        max_time_secs: Some(max_time_secs),
+        stall_seconds: deadline.map(|_| STALL_SECONDS),
+        max_filesize: if path.starts_with("/sync/v1/") || path.starts_with("/api/drafter/") {
+            46_137_344
+        } else {
+            1_048_576
+        },
+        proto: "=http,https",
+        follow_https_redirects: false,
+    };
+    let response = crate::http::send(
+        &request,
+        "authentication requires curl (an installer prerequisite)",
+    )
+    .map_err(map_http_error)?;
+    Ok((response.status, response.body))
 }
 
 /// One streamed sync download: the HTTP status and the history and account home the service named.
@@ -493,51 +431,56 @@ pub struct Download {
 
 /// Streams a sync response body to `destination` instead of holding it in memory.
 /// A refusal leaves the service's JSON error in `destination`.
-pub fn http_download(origin: &str, path: &str, bearer: &str, destination: &Path, limit: u64) -> Result<Download> {
-    // A header file, not curl's %header{} write-out: Ubuntu 22.04 ships curl 7.81, which lacks it.
-    let headers = tempfile::Builder::new().prefix("sifttext-http-").tempfile()?;
-    let socket = std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET");
-    let mut config = format!(
-        "url = {}\noutput = {}\ndump-header = {}\nwrite-out = \"%{{http_code}}\"\n",
-        config_string(&format!("{}{path}", if socket.is_some() { "http://localhost" } else { origin }))?,
-        config_string(destination.to_str().ok_or("invalid download path")?)?,
-        config_string(headers.path().to_str().ok_or("invalid download path")?)?,
-    );
-    match &socket {
-        Some(socket) => config.push_str(&format!("unix-socket = {}\nproxy = \"\"\n",
-            config_string(socket.to_str().ok_or("invalid account socket path")?)?)),
-        None => config.push_str(&format!("header = {}\n",
-            config_string(&format!("Authorization: Bearer {bearer}"))?)),
+pub fn http_download(
+    origin: &str,
+    path: &str,
+    bearer: &str,
+    destination: &Path,
+    limit: u64,
+) -> Result<Download> {
+    let socket = std::env::var_os("SIFTTEXT_ACCOUNT_SOCKET").map(PathBuf::from);
+    if let Some(socket) = &socket {
+        crate::require(socket.is_absolute(), "absolute managed account socket required")?;
     }
-    let mut child = Command::new("curl")
-        // No total deadline: a long history takes as long as the connection needs.
-        // A transfer that moves no data for a minute has stalled.
-        .args(["-q", "--silent", "--show-error", "--connect-timeout", "5",
-            "--speed-limit", "1", "--speed-time", "60",
-            "--max-filesize", &limit.to_string(), "--proto", "=http,https", "--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "sync requires curl (an installer prerequisite)")?;
-    let sent = child.stdin.take().ok_or("missing HTTP input")?.write_all(config.as_bytes());
-    let output = child.wait_with_output()?;
-    sent?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().rev().find_map(|line| line.strip_prefix("curl: ("))
-            .map_or_else(|| format!("curl {}", output.status), |line| format!("curl ({line}"));
-        return Err(TransportFailure(detail).into());
-    }
-    let received = std::fs::read_to_string(headers.path())?;
+    let headers = if socket.is_some() {
+        Vec::new()
+    } else {
+        vec![format!("Authorization: Bearer {bearer}")]
+    };
+    let url = format!("{}{path}", if socket.is_some() { "http://localhost" } else { origin });
+    let request = crate::http::Request {
+        url: &url,
+        method: None,
+        unix_socket: socket.as_deref(),
+        headers,
+        user_agent: None,
+        body: None,
+        inline_body_limit: CHECK_REQUEST_LIMIT,
+        connect_timeout_secs: 5,
+        max_time_secs: None,
+        stall_seconds: Some(60),
+        max_filesize: limit,
+        proto: "=http,https",
+        follow_https_redirects: false,
+    };
+    let (status, received) = crate::http::download(
+        &request,
+        destination,
+        true,
+        "sync requires curl (an installer prerequisite)",
+    )
+    .map_err(map_http_error)?;
     let header = |name: &str| {
-        received.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
-        }).unwrap_or_default()
+        received
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default()
     };
     Ok(Download {
-        status: std::str::from_utf8(&output.stdout)?.parse()?,
+        status,
         accepted: header("x-sifttext-accepted"),
         home: header("x-sifttext-home"),
     })

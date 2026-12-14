@@ -152,35 +152,11 @@ fn runtime_root(dir: &Path) -> PathBuf {
 }
 
 fn git_command(path: &Path) -> Command {
-    let mut command = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
-    // Identity discovery is separate; ordinary Git must not import ambient
-    // templates, filters or line-ending conversion into checked knowledge.
-    command
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(path)
-        .args(crate::GIT_CONFIG_FENCES)
-        .args([
-            "-c",
-            "init.templateDir=",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-        ]);
-    command
+    crate::git::command(path, &[])
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<String> {
-    git_output(git_command(path).args(args).output()?)
+    git_output(crate::git::run(path, args)?)
 }
 
 fn git_config_value(path: &Path, key: &str) -> Result<String> {
@@ -198,16 +174,9 @@ fn git_config_value(path: &Path, key: &str) -> Result<String> {
         "GIT_CEILING_DIRECTORIES",
         path.parent().ok_or("missing identity parent")?,
     );
-    let value = git_output(
-        command
-            .arg("-C")
-            .arg(path)
-            .args(["config", "--get", key])
-            .output()?,
-    )
-    .map_err(|_| {
-        "Read https://github.com/gojack10/sifttext-core/blob/main/INSTALL.md"
-    })?;
+    command.arg("-C").arg(path).args(["config", "--get", key]);
+    let value = git_output(crate::git::run_command(command)?)
+        .map_err(|_| "Read https://github.com/gojack10/sifttext-core/blob/main/INSTALL.md")?;
     require(
         !value.is_empty() && !value.contains(['\n', '\r', '\0', '<', '>']),
         &format!("Git config {key} needs a nonblank single-line identity without angle brackets"),
@@ -226,26 +195,11 @@ pub(crate) fn configure_git_identity(path: &Path) -> Result<()> {
 
 // Reader movement must not run inherited filters, hooks, fsmonitor or lazy fetch.
 pub(crate) fn reader_command(path: &Path, args: &[&str]) -> Command {
-    let mut cmd = git_command(path);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c", "merge.autoStash=false",
-            "-c", "rerere.enabled=false",
-            "-c", "gc.auto=0",
-            "-c", "maintenance.auto=false",
-        ])
-        .args(args);
-    cmd
+    crate::git::command(path, args)
 }
 
 pub(crate) fn reader_git(path: &Path, args: &[&str]) -> Result<String> {
-    let output = crate::checked_publication::run_command(reader_command(path, args))?;
-    crate::checked_publication::require_git_success(args.first().copied().unwrap_or(""), output.status)?;
-    git_output(output)
+    crate::git::output(path, args)
 }
 
 /// Let Git repack and expire old unreachable objects at a completed write
@@ -426,7 +380,7 @@ pub(crate) fn init_starter(policy: &Policy, path: &Path, starter: Starter<'_>) -
             .env("GIT_COMMITTER_NAME", &author_name)
             .env("GIT_COMMITTER_EMAIL", &author_email)
             .args(["commit", "-m", "knowledge: initialize local home"]);
-        git_output(commit.output()?)?;
+        git_output(crate::git::run_command(commit)?)?;
         require(
             git(path, &["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])?
                 == format!("{author_name}\n{author_email}\n{author_name}\n{author_email}"),
@@ -531,10 +485,8 @@ fn allocate_worktree(
 /// Explicitly advance only an initialized, independent, detached home reader.
 /// Accepted main already passed submission; Git supplies ff-only checkout.
 pub fn advance(policy: &Policy, home: &Path) -> Result<Value> {
-    let publication_lock = submission::publication_lock(home)?;
-    let _publication_custody = crate::checked_publication::Custody::new(&[&publication_lock])?;
-    let home_lock = submission::home_lock(home, true)?;
-    let _custody = crate::checked_publication::Custody::new(&[&home_lock])?;
+    let _publication_lock = submission::publication_lock(home)?;
+    let _home_lock = submission::home_lock(home, true)?;
     let before = reader_state(home)?;
     let target = reader_git(home, &["rev-parse", "--verify", "refs/heads/main^{commit}"])?;
     // Advancing a reader is not another submission. The accepted ref is the
@@ -637,7 +589,6 @@ fn reader_repository(home: &Path) -> Result<()> {
 
 fn reader_state(home: &Path) -> Result<String> {
     reader_repository(home)?;
-    crate::checked_publication::native_index_guard(home)?;
     let head = reader_git(home, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     // Raw -z records keep each path exact; reader_git would trim the first status column.
     let args = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"];

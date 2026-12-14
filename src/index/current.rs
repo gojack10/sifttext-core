@@ -1,6 +1,6 @@
 //! Git discovers working changes; immutable objects and unchanged derived rows are reused.
 use super::git::{Checkpoint, Objects, Snapshot, Source, attested_clean_main, include_parents};
-use super::{identity, processing_identity, working_path};
+use super::{processing_identity, working_path};
 use crate::{Policy, Result, require};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, types::ValueRef};
 use serde_json::{Value, json};
@@ -384,24 +384,22 @@ fn compatible(connection: &Connection) -> Result<bool> {
         && meta(connection, "processing")?.as_deref() == Some(processing_identity()))
 }
 
-fn current(connection: &Connection, snapshot: &Snapshot, node_links: bool) -> Result<Option<(String, String)>> {
-    if !compatible(connection)? || meta(connection, "artifacts_ready")?.as_deref() != Some("1")
+fn current(connection: &Connection, snapshot: &Snapshot, node_links: bool) -> Result<Option<String>> {
+    if !compatible(connection)?
+        || meta(connection, "artifacts_ready")?.as_deref() != Some("1")
         || (node_links && meta(connection, "node_links_ready")?.as_deref() != Some("1"))
     {
         return Ok(None);
     }
-    let (Some(version), Some(generation)) = (meta(connection, "version")?, meta(connection, "generation")?) else {
+    let Some(version) = meta(connection, "version")? else {
         return Ok(None);
     };
     if meta(connection, "git_working")?.as_deref() != Some(&snapshot.identity)
-        || !crate::outlines::indexed_current(connection)? {
+        || !crate::outlines::indexed_current(connection)?
+    {
         return Ok(None);
     }
-    if meta(connection, "artifacts_ready")?.as_deref() != Some("1")
-        || meta(connection, "generation")?.as_deref() != Some(&generation) {
-        return Ok(None);
-    }
-    Ok(Some((version, generation)))
+    Ok(Some(version))
 }
 
 // A donor is an optional exact-input memo, never an acceptance or source-freshness
@@ -919,7 +917,7 @@ pub(crate) fn repair(policy: &Policy, path: &Path) -> Result<(String, i64)> {
 pub(crate) fn prepare(
     _policy: &Policy, path: &Path, donor: Option<&Path>,
 ) -> Result<(String, i64)> {
-    with_source(path, donor, None, true, false, false, false, |tx, _| {
+    with_source(path, donor, None, true, true, false, false, |tx, _| {
         Ok(tx.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?)
     })
 }
@@ -942,7 +940,7 @@ pub(crate) fn with_current_read_only<T>(
     path: &Path,
     query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
 ) -> Result<(String, T)> {
-    with_source(path, None, None, false, true, false, true, query)
+    with_source(path, None, None, false, false, false, true, query)
 }
 
 pub(crate) fn with_current_from<T>(
@@ -951,21 +949,20 @@ pub(crate) fn with_current_from<T>(
     prepared: Option<&Path>,
     query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
 ) -> Result<(String, T)> {
-    with_source(path, prepared, None, false, true, false, false, query)
+    with_source(path, prepared, None, false, false, false, false, query)
 }
 
 /// Reader advance needs completed derived state, not a query over mutable rows.
-/// Reuse the final refresh barrier instead of opening a query and rediscovering
-/// the same inputs twice afterward. A warm completion still captures Git once.
-/// The accepted version is reusable only for an exact, clean Git tree.
+/// A warm completion captures Git once. The accepted version is reusable only
+/// for an exact, clean Git tree.
 pub(crate) fn refresh_current(
     path: &Path, prepared: Option<&Path>, accepted: Option<(&str, &str)>,
 ) -> Result<String> {
-    Ok(with_source(path, prepared, accepted, false, false, false, false, |_, _| Ok(()))?.0)
+    Ok(with_source(path, prepared, accepted, false, true, false, false, |_, _| Ok(()))?.0)
 }
 
 pub(super) fn prepare_node_links(path: &Path) -> Result<()> {
-    with_source(path, None, None, true, false, true, false, |_, _| Ok(()))?;
+    with_source(path, None, None, true, true, true, false, |_, _| Ok(()))?;
     Ok(())
 }
 
@@ -978,7 +975,7 @@ pub(super) fn invalidate_node_links(path: &Path) -> Result<()> {
 
 fn with_source<T>(
     path: &Path, prepared: Option<&Path>,
-    accepted: Option<(&str, &str)>, prepare: bool, verify_query: bool,
+    accepted: Option<(&str, &str)>, prepare: bool, always_checkpoint: bool,
     prepare_links: bool, allow_attested_clean: bool,
     mut query: impl FnMut(&Transaction<'_>, &str) -> Result<T>,
 ) -> Result<(String, T)> {
@@ -994,7 +991,6 @@ fn with_source<T>(
         Some(packet)
     } else { None };
     let directory = cache_directory(&root, prepare)?;
-    let directory_id = identity(&directory)?;
     let private = if prepare { private_build(&directory)? } else { None };
     let active = private.as_ref().map(|(_, stage)| stage.path()).unwrap_or(&directory);
     let _readonly_lock;
@@ -1010,7 +1006,6 @@ fn with_source<T>(
         Err(error) => return Err(error),
     };
     let database = active.join("index.sqlite");
-    let database_id = identity(&database)?;
     let donor = prepared.and_then(|p| donor(p).ok());
     let node_links = prepare_links || crate::node_links::enabled(&root)?;
     let mut attested_clean = (allow_attested_clean && !prepare)
@@ -1018,7 +1013,7 @@ fn with_source<T>(
         .flatten();
     let mut checkpoint = if readonly {
         Checkpoint::Never
-    } else if prepare || !verify_query {
+    } else if prepare || always_checkpoint {
         Checkpoint::Always
     } else {
         Checkpoint::IfMissing
@@ -1055,7 +1050,9 @@ fn with_source<T>(
         let tx = connection.transaction()?;
         require(prepare || (compatible(&tx)? && crate::outlines::indexed_current(&tx)?),
             &preparation_required(&root))?;
-        let tx = if current(&tx, &snapshot, node_links)?.is_none() {
+        let (tx, version) = if let Some(version) = current(&tx, &snapshot, node_links)? {
+            (tx, version)
+        } else {
             if snapshot.is_attested_clean() {
                 // Never refresh or stamp the index under an unverified clean
                 // assumption; retry immediately with full Git status discovery.
@@ -1081,34 +1078,12 @@ fn with_source<T>(
             } else if !snapshot.unchanged()? {
                 continue;
             }
-            connection.transaction()?
-        } else { tx };
-        let Some((version, generation)) = current(&tx, &snapshot, node_links)? else { continue };
+            let tx = connection.transaction()?;
+            let Some(version) = current(&tx, &snapshot, node_links)? else { continue };
+            (tx, version)
+        };
         let result = query(&tx, &version)?;
         tx.commit()?;
-        // Real queries retain their post-query source barrier. Ensure-only
-        // callers have no intervening query work; refresh already checked it.
-        if verify_query && !snapshot.unchanged()? {
-            attested_clean = None;
-            continue;
-        }
-        let observer = if readonly {
-            open_readonly_cache(active)?
-        } else {
-            open_cache(active, false)?
-        };
-        // A fresh connection observes another publisher's dirty generation;
-        // the original read transaction cannot. No additional source scan.
-        if current(&observer, &snapshot, node_links)? != Some((version.clone(), generation)) {
-            continue;
-        }
-        for (p, expected) in [(&directory, directory_id), (&database, database_id)] {
-            let actual = identity(p)?;
-            require((actual.0, actual.1) == (expected.0, expected.1), "replaced cache identity")?;
-            if readonly && p == &database {
-                require(actual == expected, "cache modified during read-only query")?;
-            }
-        }
         if prepare {
             // SQLite keeps released pages until compaction. Do this on explicit
             // preparation only, and leave small gaps available for reuse.
@@ -1126,7 +1101,6 @@ fn with_source<T>(
             }
         }
         if private.is_some() {
-            drop(observer);
             let (busy, logged, copied): (i64, i64, i64) = connection.query_row(
                 "PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             require(busy == 0 && logged == 0 && copied == 0, "private index checkpoint incomplete")?;

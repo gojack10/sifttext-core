@@ -1,14 +1,13 @@
 //! Agent-facing onboarding, projected from retained state without changing it.
 use super::{commands, sync};
 use serde_json::{Value, json};
-use sifttext_file_graph::{Result, lean_render, updates};
+use sifttext_file_graph::{Policy, Result, lean_render, outlines, updates};
 use std::{
     collections::BTreeSet,
     env, fs,
     io::Read,
     mem::MaybeUninit,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 fn field(lines: &mut Vec<String>, key: &str, value: Value) -> Result<()> {
@@ -156,30 +155,30 @@ fn retrieval_tool_fields(lines: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn command_output(lines: &mut Vec<String>, key: &str, command: &mut Command) -> Result<bool> {
-    match command.output() {
-        Ok(output) if output.status.success() => {
-            lines.push(format!("{key}:"));
-            lines.extend(String::from_utf8_lossy(&output.stdout).lines()
-                .map(|line| format!("  {line}")));
-            Ok(true)
-        }
-        Ok(output) => {
-            eprintln!("{key} unavailable: {}", String::from_utf8_lossy(&output.stderr).trim());
-            field(lines, key, json!("unavailable"))?;
-            Ok(false)
-        }
-        Err(error) => {
-            eprintln!("{key} unavailable: {error}");
-            field(lines, key, json!("unavailable"))?;
-            Ok(false)
+fn home_entries(home: &Path) -> Result<Vec<String>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(home)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') {
+            entries.push(name);
         }
     }
+    entries.sort();
+    Ok(entries)
 }
 
-fn knowledge_fields(lines: &mut Vec<String>, home: &Path, sifttext: &Path) -> Result<()> {
+fn knowledge_fields(policy: &Policy, lines: &mut Vec<String>, home: &Path, sifttext: &Path) -> Result<()> {
     field(lines, "knowledge-home", json!(home))?;
-    command_output(lines, "knowledge-home-entries", Command::new("ls").arg("-1").arg(home))?;
+    match home_entries(home) {
+        Ok(entries) => {
+            lines.push("knowledge-home-entries:".into());
+            lines.extend(entries.into_iter().map(|entry| format!("  {entry}")));
+        }
+        Err(error) => {
+            eprintln!("knowledge-home-entries unavailable: {error}");
+            field(lines, "knowledge-home-entries", json!("unavailable"))?;
+        }
+    }
     let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
     let fd = retrieval_tool(&["fd", "fdfind"]).unwrap_or_else(|| PathBuf::from("fd"));
     let command = format!(
@@ -187,9 +186,20 @@ fn knowledge_fields(lines: &mut Vec<String>, home: &Path, sifttext: &Path) -> Re
         quote(&fd), quote(&home.join("trees")), quote(sifttext), quote(home),
     );
     field(lines, "trees-command", json!(command))?;
-    let ready = command_output(lines, "trees-output", Command::new("bash").args(["-o", "pipefail", "-c", &command]))?;
+    let ready = match outlines::trees_table(policy, home) {
+        Ok(table) => {
+            lines.push("trees-output:".into());
+            lines.extend(table.lines().map(|line| format!("  {line}")));
+            true
+        }
+        Err(error) => {
+            eprintln!("trees-output unavailable: {error}");
+            field(lines, "trees-output", json!("unavailable"))?;
+            false
+        }
+    };
     // A managed worker needs a successful root query, not a degraded local
-    // CLI receipt. Use the query's actual exit status, not its rendered text.
+    // CLI receipt. Use the query's actual outcome, not its rendered text.
     if !ready && home == Path::new("/workspace/knowledge") && Path::new("/run/workspace-view-enabled").is_file() {
         return Err("workspace tree list unavailable".into());
     }
@@ -206,7 +216,7 @@ fn references(lines: &mut Vec<String>, key: &str, values: &BTreeSet<String>) -> 
     Ok(())
 }
 
-pub(super) fn render(home: &Path, entry: &Value) -> Result<String> {
+pub(super) fn render(policy: &Policy, home: &Path, entry: &Value) -> Result<String> {
     let home = std::fs::canonicalize(home)?;
     let mut lines = Vec::new();
     let mut actions = Vec::new();
@@ -220,7 +230,7 @@ pub(super) fn render(home: &Path, entry: &Value) -> Result<String> {
         field(&mut lines, "command-by-name", json!("unavailable"))?;
         actions.push("`sifttext` does not run by name in this chat's shell, so the startup block's first command fails here. Use `command` for SiftText in this chat. Make `sifttext` run by name in this agent's new chats without administrator access, or tell the user exactly what to do.".to_owned());
     }
-    knowledge_fields(&mut lines, &home, &sifttext)?;
+    knowledge_fields(policy, &mut lines, &home, &sifttext)?;
     match sync::instructions(&home) {
         Ok(receipts) => for receipt in receipts {
             if let Some(state) = receipt["transport"].as_str() { transport = state.to_owned(); }

@@ -11,7 +11,6 @@ use std::{
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -19,39 +18,6 @@ use std::{
 const ROOT: &str = "/api/drafter/jobs";
 const BUNDLE_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_POLL_SECONDS: u64 = 960;
-
-fn git_cmd(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    for (k, _) in std::env::vars_os() {
-        if k.as_encoded_bytes().starts_with(b"GIT_") {
-            cmd.env_remove(k);
-        }
-    }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-        ])
-        .args(args);
-    cmd
-}
-
-fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = git_cmd(repo, args).output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git {} failed: {}", args.first().copied().unwrap_or(""), stderr.trim()).into());
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-}
 
 fn oid(value: &str) -> Result<&str> {
     require(
@@ -62,7 +28,7 @@ fn oid(value: &str) -> Result<&str> {
 }
 
 pub(crate) fn accepted_head(home: &Path) -> Result<String> {
-    let head = git_stdout(home, &["rev-parse", "refs/heads/main"])?;
+    let head = crate::git::output(home, &["rev-parse", "refs/heads/main"])?;
     oid(&head)?;
     Ok(head)
 }
@@ -71,7 +37,7 @@ pub(crate) fn create_base_bundle(home: &Path) -> Result<(String, String)> {
     let base = accepted_head(home)?;
     let bundle = tempfile::Builder::new().prefix("sifttext-draft-base-").tempfile()?;
     let path = bundle.path().to_str().ok_or("non-UTF-8 bundle path")?;
-    git_stdout(home, &["bundle", "create", path, "refs/heads/main"])?;
+    crate::git::output(home, &["bundle", "create", path, "refs/heads/main"])?;
     let bytes = fs::read(bundle.path())?;
     require(
         !bytes.is_empty() && bytes.len() <= BUNDLE_LIMIT,
@@ -234,18 +200,18 @@ pub fn apply_bundle_and_artifacts(
         bundle.write_all(&bundle_bytes)?;
         let bundle_path = bundle.path().to_str().ok_or("non-UTF-8 bundle path")?;
 
-        git_stdout(home, &["bundle", "verify", bundle_path])?;
-        let heads = git_stdout(home, &["bundle", "list-heads", bundle_path])?;
+        crate::git::output(home, &["bundle", "verify", bundle_path])?;
+        let heads = crate::git::output(home, &["bundle", "list-heads", bundle_path])?;
         let expected_head = format!("{commit} refs/heads/main");
         require(
             heads.lines().any(|line| line.trim() == expected_head),
             "hosted Drafter bundle does not advertise expected commit on refs/heads/main",
         )?;
         let temp_ref = format!("refs/sifttext/hosted-drafter/{commit}");
-        git_stdout(home, &["fetch", "--no-tags", bundle_path, &format!("refs/heads/main:{temp_ref}")])?;
-        let ancestor = git_cmd(home, &["merge-base", "--is-ancestor", &local_head, commit]).status()?;
+        crate::git::output(home, &["fetch", "--no-tags", bundle_path, &format!("refs/heads/main:{temp_ref}")])?;
+        let ancestor = crate::git::run(home, &["merge-base", "--is-ancestor", &local_head, commit])?.status;
         if !ancestor.success() {
-            let _ = git_stdout(home, &["update-ref", "-d", &temp_ref]);
+            let _ = crate::git::output(home, &["update-ref", "-d", &temp_ref]);
             return Err(format!(
                 "local knowledge home moved to {local_head}, which is not an ancestor of drafted commit {commit}; sync or reconcile before retrying"
             )
@@ -258,7 +224,7 @@ pub fn apply_bundle_and_artifacts(
                 .as_str()
                 .ok_or("import_worktree missing worktree path")?,
         );
-        git_stdout(&wt_path, &["reset", "--hard", commit])?;
+        crate::git::output(&wt_path, &["reset", "--hard", commit])?;
 
         let receipt = local::submit_received(
             policy,
@@ -271,7 +237,7 @@ pub fn apply_bundle_and_artifacts(
                 explicit: BTreeSet::new(),
             },
         )?;
-        let _ = git_stdout(home, &["update-ref", "-d", &temp_ref]);
+        let _ = crate::git::output(home, &["update-ref", "-d", &temp_ref]);
         applied_commit = receipt["accepted"]
             .as_str()
             .unwrap_or(commit)

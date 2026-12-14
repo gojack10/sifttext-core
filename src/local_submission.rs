@@ -138,7 +138,7 @@ fn expire_registered_draft(common: &Path, draft: &Path, now: std::time::SystemTi
         }
         false
     };
-    let _custody = checked_publication::Custody::new(&[&lifecycle, &lease])?;
+    let _locks = (lifecycle, lease);
     let mut args = vec!["worktree", "remove", "--force"];
     if initializing { args.push("--force"); }
     args.push(draft.to_str().ok_or("non-UTF-8 draft")?);
@@ -175,8 +175,7 @@ pub(crate) struct RetainedSubmission {
 /// Read exact retry arguments under the same custody as submit. The updater
 /// independently checks their relationship to its retained official merge.
 pub(crate) fn retained_submission(home: &Path, draft: &Path) -> Result<Option<RetainedSubmission>> {
-    let lease = DraftLease::acquire(home, draft)?;
-    let _custody = lease.custody()?;
+    let _lease = DraftLease::acquire(home, draft)?;
     let _publication = publication_lock(home)?;
     let path = save_root(home)?.join(format!("{}.json", draft_key(draft)?));
     if !path.try_exists()? {
@@ -328,12 +327,6 @@ impl DraftLease {
         Ok(Self { _lifecycle: lifecycle, _file: file, _home_file: home_file, root, key })
     }
 
-    pub(crate) fn custody(&self) -> Result<checked_publication::Custody> {
-        let mut files = vec![&self._lifecycle, &self._file];
-        if let Some(home) = &self._home_file { files.push(home); }
-        checked_publication::Custody::new(&files)
-    }
-
     pub(crate) fn check(&self, repo: &Path, draft: Option<&Path>) -> Result<()> {
         require(
             draft.map(draft_key).transpose()?.as_deref() == Some(self.key.as_str())
@@ -405,12 +398,7 @@ fn submit_with_status(
     let commit = request.commit.as_ref().ok_or("missing submitted commit")?;
     let base = request.base.as_ref().ok_or("missing submitted base")?;
     let draft_lease = DraftLease::acquire(home, draft)?;
-    let _custody = draft_lease.custody()?;
-    let publication_file = publication_lock(home)?;
-    let publication_custody = checked_publication::Custody::new(&[&publication_file])?;
-    // Tuple fields drop in order: pop inner custody before closing its file.
-    // Helpers inherit this description through the existing custody transport.
-    let mut publication = Some((publication_custody, publication_file));
+    let mut publication = Some(publication_lock(home)?);
     // Accepted Git objects, not the mutable home reader, supply the baseline.
     // Check reader cleanliness only before advancing it during finishing.
     let root = save_root(home)?;
@@ -695,8 +683,7 @@ fn submit_with_status(
     let mut finishing_stage = "reader_state";
     let mut finish = || -> Result<Value> {
         let advanced = {
-            let home_lock = home_lock(home, true)?;
-            let _home_custody = checked_publication::Custody::new(&[&home_lock])?;
+            let _home_lock = home_lock(home, true)?;
             let before = reader_state(home)?;
             finishing_stage = "reader_advance";
             advance_checked(

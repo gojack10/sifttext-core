@@ -1,14 +1,12 @@
 //! Cooperative local Git publication. Git merges authored files; caches never merge.
 //! The accepted branch must not be checked out. `save` and `review` check the submitted draft.
 mod ceiling;
-mod lifetime;
 use crate::{Policy, Result, candidate_validation as gate, require};
-pub(crate) use lifetime::Custody;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::Instant,
@@ -120,56 +118,24 @@ pub fn cli_json(receipt: &impl Serialize) -> Result<String> {
     serde_json::to_string_pretty(&output).map_err(Into::into)
 }
 
-// Disable inherited Git routing/config and execution hooks. Repository-local
-// attributes are refused below rather than trusting arbitrary merge/filter drivers.
+// Disable inherited Git routing/config and execution hooks.
 fn command(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_AUTHOR_NAME", "SiftText Core")
+    let mut cmd = crate::git::command(repo, args);
+    cmd.env("GIT_AUTHOR_NAME", "SiftText Core")
         .env("GIT_AUTHOR_EMAIL", "core@example.invalid")
         .env("GIT_COMMITTER_NAME", "SiftText Core")
-        .env("GIT_COMMITTER_EMAIL", "core@example.invalid")
-        .args(["-C"])
-        .arg(repo)
-        .args(crate::GIT_CONFIG_FENCES)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "merge.autoStash=false",
-            "-c",
-            "rerere.enabled=false",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
-        ])
-        .args(args);
+        .env("GIT_COMMITTER_EMAIL", "core@example.invalid");
     cmd
 }
-// Bounded helper-inclusive execution: drain both pipes, stop oversized or hung Git.
+// Bounded execution: drain both pipes, stop oversized or hung Git.
 fn run(repo: &Path, args: &[&str]) -> Result<Output> {
     run_command(command(repo, args))
 }
 pub(crate) fn run_command(cmd: Command) -> Result<Output> {
-    lifetime::run(cmd)
+    crate::git::run_command(cmd)
 }
 pub(crate) fn failure_operation(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
-    lifetime::failure_operation(error)
-        .or_else(|| error.source().and_then(failure_operation))
+    crate::git::failure_operation(error)
 }
 pub(crate) fn failure_kind(error: &dyn std::fmt::Display) -> &'static str {
     let s = error.to_string();
@@ -198,7 +164,7 @@ pub(crate) fn failure_kind(error: &dyn std::fmt::Display) -> &'static str {
     }
 }
 pub(crate) fn require_git_success(operation: &str, status: std::process::ExitStatus) -> Result<()> {
-    if status.success() { Ok(()) } else { Err(lifetime::nonzero(operation, status)) }
+    crate::git::require_success(operation, status)
 }
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let out = run(repo, args)?;
@@ -229,7 +195,6 @@ fn clean_draft(draft: &Path, expected: &str) -> Result<()> {
         git(draft, &["rev-parse", "HEAD"])? == expected,
         "draft HEAD changed",
     )?;
-    native_index_guard(draft)?;
     let status = run(
         draft,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
@@ -419,80 +384,6 @@ pub(crate) fn protect_artifact_owners(home: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject hidden edits and malformed indexes, while allowing Git-owned sparse
-/// omission in linked editing worktrees. Immutable Git trees remain the complete
-/// acceptance input; skip-worktree is not evidence of a deletion.
-pub(crate) fn native_index_guard(repo: &Path) -> Result<()> {
-    let sparse = crate::local::sparse_checkout(repo)?;
-    if sparse {
-        require(fs::symlink_metadata(repo.join(".git"))?.is_file(),
-            "sparse checkout is supported only in linked editing worktrees; keep the normal home complete")?;
-    }
-    let config = run(repo, &["config", "--null", "--get-regexp", "^core\\.splitindex$"])?;
-    require(matches!(config.status.code(), Some(0 | 1)), "Git configuration unavailable")?;
-    for entry in config.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
-        let entry = std::str::from_utf8(entry)?;
-        let (key, value) = entry.split_once('\n').ok_or("invalid Git configuration")?;
-        require(matches!(value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0"),
-            &format!("unsupported Git configuration {key}; preserve files and disable split index before retrying"))?;
-    }
-    require(git(repo, &["rev-parse", "--shared-index-path"])?.is_empty(),
-        "split Git index unsupported; preserve files and disable split index before retrying")?;
-    let git_dir = PathBuf::from(git(repo, &["rev-parse", "--absolute-git-dir"])?);
-    for name in ["config.worktree", "info/sparse-checkout"] {
-        let path = git_dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                use std::os::unix::fs::MetadataExt;
-                require(meta.is_file() && meta.nlink() == 1,
-                    &format!("unsafe Git configuration at {}; preserve files before retrying", path.display()))?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let attributes = PathBuf::from(git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"])?);
-    let metadata = fs::symlink_metadata(&attributes);
-    require(metadata.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        || metadata.is_ok_and(|m| m.is_file() && m.len() == 0),
-        &format!("unsupported repository attributes at {}; preserve files before retrying", attributes.display()))?;
-    let check_attributes = |parent: &Path| -> Result<()> {
-        let path = repo.join(parent).join(".gitattributes");
-        require(fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-            &format!("unsupported working attributes at {}; preserve files before retrying", path.display()))
-    };
-    check_attributes(Path::new(""))?;
-    let operation = crate::scratch::Directory::new()?;
-    let mut files = tempfile::tempfile_in(operation.path())?;
-    let output = lifetime::run_stdout_file(command(repo, &["ls-files", "-v", "-z"]), &files)?;
-    require(output.status.success(), "Git index inventory unavailable")?;
-    if files.metadata()?.len() != 0 {
-        files.seek(SeekFrom::End(-1))?;
-        let mut end = [0];
-        files.read_exact(&mut end)?;
-        require(end == [0], "truncated Git index inventory; preserve files before retrying")?;
-    }
-    files.rewind()?;
-    let mut previous_parent = PathBuf::new();
-    for entry in BufReader::new(files).split(0) {
-        let entry = entry?;
-        require(entry.starts_with(b"H ") || (sparse && entry.starts_with(b"S ")),
-            &format!("hidden, unmerged or malformed Git index entry {}; preserve files and clear assume-unchanged or resolve the index before retrying", String::from_utf8_lossy(&entry)))?;
-        let text = std::str::from_utf8(&entry[2..])?;
-        require(!text.is_empty() && !text.starts_with('/')
-            && text.split('/').all(|part| !part.is_empty() && part != "." && part != ".."),
-            "unsafe Git index path; preserve files before retrying")?;
-        let parent = Path::new(text).parent().ok_or("missing tracked parent")?;
-        for ancestor in parent.ancestors() {
-            if !previous_parent.starts_with(ancestor) { check_attributes(ancestor)?; }
-        }
-        previous_parent = parent.to_path_buf();
-    }
-    drop(previous_parent);
-    crate::release_unused_memory();
-    Ok(())
-}
-
 pub(crate) fn accepted(repo: &Path, reference: &str) -> Result<String> {
     require(
         reference.starts_with("refs/heads/"),
@@ -617,7 +508,6 @@ fn submit_inner(
             &owned
         };
         lease.check(&request.repo, Some(draft))?;
-        let _custody = lease.custody()?;
         execute(
             policy,
             request,
@@ -863,7 +753,6 @@ fn execute(
             git(&view, &["write-tree"])? == *r.tree.as_ref().ok_or("missing candidate tree")?,
             "merge index changed; retain the draft",
         )?;
-        native_index_guard(&view)?;
         let changes = run(&view, &["diff-files", "--no-ext-diff", "--name-only", "-z", "--ignore-submodules=none"])?;
         require(changes.status.success() && changes.stdout.is_empty(),
             "working files changed after merge; preserve the draft before retrying")?;

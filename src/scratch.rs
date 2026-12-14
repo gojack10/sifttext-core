@@ -46,10 +46,9 @@ fn open_gate(path: &Path) -> Result<fs::File> {
 }
 
 /// A live lease protects long-running operations even when their files are old.
-/// Git helpers inherit custody. Normal completion removes the entire directory;
-/// an interrupted process leaves rebuildable files for startup expiry.
+/// Normal completion removes the entire directory; an interrupted process leaves
+/// rebuildable files for startup expiry.
 pub(crate) struct Directory {
-    custody: Option<crate::checked_publication::Custody>,
     gate: Option<fs::File>,
     directory: Option<tempfile::TempDir>,
     files: PathBuf,
@@ -62,10 +61,9 @@ impl Directory {
         let directory = tempfile::Builder::new().prefix("binary-").tempdir_in(parent)?;
         let gate = open_gate(&directory.path().join("lease"))?;
         gate.lock()?;
-        let custody = crate::checked_publication::Custody::new(&[&gate])?;
         let files = directory.path().join("files");
         private_directory(&files)?;
-        Ok(Self { custody: Some(custody), gate: Some(gate), directory: Some(directory), files })
+        Ok(Self { gate: Some(gate), directory: Some(directory), files })
     }
     pub(crate) fn path(&self) -> &Path {
         &self.files
@@ -73,11 +71,8 @@ impl Directory {
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        self.custody.take();
         self.gate.take();
         if let Some(directory) = self.directory.take() {
-            // A surviving child still owns the inherited lease. Do not unlink
-            // its working files just because the original caller went away.
             match open_gate(&directory.path().join("lease")) {
                 Ok(gate) if gate.try_lock().is_ok() => { drop(directory); }
                 _ => { let _ = directory.keep(); }
