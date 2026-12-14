@@ -1,8 +1,8 @@
 //! Indexed outline reads.
 mod format;
 mod indexed;
-use crate::{Result, require};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use crate::Result;
+use std::path::Path;
 
 /// Project IDs or producer paths from stdin as named rows, once each in input order.
 pub fn producer_outline(policy: &crate::Policy, store: &Path, input: &str) -> Result<String> {
@@ -27,35 +27,3 @@ pub enum Outline {
     Suppressed(usize),
 }
 pub(crate) use indexed::{indexed_current, indexed_outline, refresh_indexed_from, selected_rows, write_compiled};
-
-/// Only known generated paths are excluded from authored inventory. Never follow a link.
-pub(crate) fn derived(relative: &Path) -> bool {
-    let p: Vec<_> = relative.components().collect();
-    (p.len() >= 2
-        && p[0].as_os_str() == ".sifttext"
-        && ["outline-stage", "outlines"]
-            .iter()
-            .any(|s| p[1].as_os_str() == *s))
-        || (p.len() == 3
-            && p[0].as_os_str() == "nodes"
-            && [
-                "outline.lean",
-                "outline.full.lean",
-                "outline.lean.meta.json",
-                "outline.full.lean.meta.json",
-            ]
-            .iter()
-            .any(|s| p[2].as_os_str() == *s))
-}
-
-pub(crate) fn safe_derived(path: &Path) -> Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if m.is_dir() {
-        for p in crate::entries(path)? {
-            safe_derived(&p)?;
-        }
-        Ok(())
-    } else {
-        require(m.is_file() && m.nlink() == 1, "unsafe generated entry")
-    }
-}

@@ -1,5 +1,5 @@
 //! Source-built local onramp over the existing checked native components.
-use crate::{Entry, Policy, Result, Store, candidate_validation, index, require};
+use crate::{Policy, Result, candidate_validation, index, require};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 /// The recognized home marker. Initialization writes it verbatim and never edits it.
@@ -128,9 +128,9 @@ pub(crate) fn exclude_local_artifacts(home: &Path, pointer: bool, extra: &[&str]
 
 /// True only when a store carries the complete canonical pipeline: the entry and
 /// its ordered children. Empty and custom bundles without it get no pointer.
-fn carries_pipeline(store: &Store) -> bool {
-    store.nodes.contains_key(ENTRY)
-        && store.children.get(ENTRY).is_some_and(|children| {
+fn carries_pipeline(view: &crate::git_snapshot::GitView) -> bool {
+    view.nodes.contains_key(ENTRY)
+        && view.children.get(ENTRY).is_some_and(|children| {
             children.iter().map(String::as_str).collect::<Vec<_>>() == PIPELINE
         })
 }
@@ -279,111 +279,6 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn git_with_input(path: &Path, args: &[&str], input: Vec<u8>) -> Result<String> {
-    let mut child = git_command(path)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().ok_or("Git stdin unavailable")?;
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child.wait_with_output()?;
-    writer.join().map_err(|_| "Git stdin writer panicked")??;
-    git_output(output)
-}
-
-fn stage_initialized_home(path: &Path, seed: Option<&Store>, commit: bool) -> Result<bool> {
-    let mut files = vec![(PathBuf::from(".gitignore"), 0o100644, IGNORE.as_bytes())];
-    if let Some(seed) = seed {
-        for (rel, entry) in &seed.inventory {
-            if !(rel.starts_with("nodes") || rel.starts_with("trees")) {
-                continue;
-            }
-            match entry {
-                Entry::File(bytes) => files.push((rel.clone(), 0o100644, bytes.as_slice())),
-                Entry::FileRef { .. } => return Err("initialization requires a full starter capture".into()),
-                Entry::Link(target) => {
-                    files.push((rel.clone(), 0o120000, target.as_os_str().as_encoded_bytes()))
-                }
-                Entry::Dir => {}
-            }
-        }
-    } else {
-        files.push((PathBuf::from("trees/.keep"), 0o100644, b""));
-    }
-
-    if files.iter().any(|(rel, _, _)| {
-        rel.as_os_str().as_encoded_bytes().contains(&b'\n')
-            || (rel != Path::new(".gitignore")
-                && rel
-                    .file_name()
-                    .is_some_and(|name| name == ".gitignore" || name == ".gitattributes"))
-    }) {
-        git(path, &["add", "--", ".gitignore", "nodes", "trees"])?;
-        return Ok(false);
-    }
-    // Git batches blobs and, on initialization, trees and the initial commit.
-    // Ordinary staging callers still receive only an index, without a new ref.
-    let mut blobs = Vec::new();
-    for (index, (_, _, bytes)) in files.iter().enumerate() {
-        let mark = index + 1;
-        blobs.extend_from_slice(format!("blob\nmark :{mark}\ndata {}\n", bytes.len()).as_bytes());
-        blobs.extend_from_slice(bytes);
-        blobs.push(b'\n');
-        if !commit {
-            blobs.extend_from_slice(format!("get-mark :{mark}\n").as_bytes());
-        }
-    }
-    if commit {
-        let identity = git(path, &["var", "GIT_COMMITTER_IDENT"])?;
-        let message = b"knowledge: initialize local home\n";
-        blobs.extend_from_slice(
-            format!(
-                "commit refs/heads/main\ncommitter {identity}\ndata {}\n",
-                message.len()
-            )
-            .as_bytes(),
-        );
-        blobs.extend_from_slice(message);
-        blobs.push(b'\n');
-        for (index, (rel, mode, _)) in files.iter().enumerate() {
-            blobs.extend_from_slice(format!("M {mode:o} :{} ", index + 1).as_bytes());
-            blobs.extend_from_slice(rel.as_os_str().as_encoded_bytes());
-            blobs.push(b'\n');
-        }
-        blobs.push(b'\n');
-    }
-    blobs.extend_from_slice(b"done\n");
-    let oids = git_with_input(path, &["fast-import", "--quiet"], blobs)?;
-    if commit {
-        git(path, &["read-tree", "HEAD"])?;
-        return Ok(true);
-    }
-    let oids: Vec<_> = oids.lines().collect();
-    require(
-        oids.len() == files.len(),
-        "Git returned an incomplete initial object list",
-    )?;
-    let index = files
-        .iter()
-        .zip(oids)
-        .map(|((rel, mode, _), oid)| {
-            require(
-                !oid.is_empty() && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "Git returned an invalid initial object ID",
-            )?;
-            let mut entry = format!("{mode:o} {oid}\t").into_bytes();
-            entry.extend_from_slice(rel.as_os_str().as_encoded_bytes());
-            entry.push(0);
-            Ok(entry)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .concat();
-    git_with_input(path, &["update-index", "-z", "--index-info"], index)?;
-    Ok(false)
-}
-
 fn id() -> Result<String> {
     let mut b = [0u8; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
@@ -400,22 +295,52 @@ fn id() -> Result<String> {
     ))
 }
 
-pub(crate) fn check(
-    policy: &Policy,
-    path: &Path,
-) -> Result<candidate_validation::Report> {
-    let report = candidate_validation::validate(
-        policy,
-        &candidate_validation::Request {
-            store: path.to_owned(),
-        },
-    );
-    require(report.status == "current", &report.cli_lean()?)?;
-    Ok(report)
+pub(crate) enum Starter<'a> {
+    Empty,
+    Native {
+        dirs: &'a [&'a str],
+        files: &'a [(&'a str, &'a str)],
+        links: &'a [(&'a str, &'a str)],
+    },
+    Bundle(&'a Path),
+}
+
+fn copy_bundle_dir(src: &Path, dst: &Path, skip_node_derived: bool) -> Result<()> {
+    crate::real_dir(src)?;
+    fs::create_dir(dst)?;
+    let in_nodes = src.file_name().is_some_and(|name| name == "nodes");
+    for entry in crate::entries(src)? {
+        let name = entry.file_name().ok_or("missing bundle filename")?;
+        if skip_node_derived
+            && ["artifacts", "parent", "links-to", "linked-from"]
+                .iter()
+                .any(|ignored| name == *ignored)
+        {
+            continue;
+        }
+        let target = dst.join(name);
+        let meta = fs::symlink_metadata(&entry)?;
+        if meta.file_type().is_symlink() {
+            symlink(fs::read_link(&entry)?, &target)?;
+        } else if meta.is_dir() {
+            copy_bundle_dir(&entry, &target, in_nodes)?;
+        } else {
+            new_file(&target, &crate::read_regular(&entry)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// Existing directories are inspected, never adopted or repaired by initialization.
 pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Value> {
+    init_starter(
+        policy,
+        path,
+        starter.map_or(Starter::Empty, Starter::Bundle),
+    )
+}
+
+pub(crate) fn init_starter(policy: &Policy, path: &Path, starter: Starter<'_>) -> Result<Value> {
     let parent = path.parent().ok_or("home needs a parent directory")?;
     require(
         path.is_absolute()
@@ -442,21 +367,16 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
         crate::skills::install_missing(path);
         return Ok(json!({"home": fs::canonicalize(path)?, "created": false}));
     }
-    // Validate and capture the shipped native tree before touching the destination.
-    let seed = starter
-        .map(|source| -> Result<Store> {
-            let (report, capture) = candidate_validation::validate_with_capture(
-                policy,
-                &candidate_validation::Request {
-                    store: source.to_owned(),
-                },
-            );
-            require(report.status == "current", &report.cli_lean()?)?;
-            Ok(capture
-                .ok_or("missing validated starter capture")?
-                .into_snapshot()?)
-        })
-        .transpose()?;
+    let bundle = match starter {
+        Starter::Bundle(source) => {
+            crate::real_dir(source)?;
+            let source = fs::canonicalize(source)?;
+            crate::real_dir(&source.join("nodes"))?;
+            crate::real_dir(&source.join("trees"))?;
+            Some(source)
+        }
+        _ => None,
+    };
     // A new independent repository cannot inherit an ancestor repo's local
     // identity. Read only the configured author identity before touching the home.
     let identity = crate::scratch::Directory::new()?;
@@ -464,57 +384,41 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
     let author_name = git_config_value(&identity_path, "user.name")?;
     let author_email = git_config_value(&identity_path, "user.email")?;
     fs::create_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    fs::create_dir(path.join("nodes"))?;
-    fs::create_dir(path.join("trees"))?;
-    if let Some(seed) = &seed {
-        for (rel, entry) in &seed.inventory {
-            if rel == Path::new("nodes")
-                || rel == Path::new("trees")
-                || !(rel.starts_with("nodes") || rel.starts_with("trees"))
-            {
-                continue; // A prior starter inspection may have created its cache directory.
+    let initialized = (|| -> Result<(String, usize, bool)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        match starter {
+            Starter::Empty => {
+                fs::create_dir(path.join("nodes"))?;
+                fs::create_dir(path.join("trees"))?;
+                new_file(&path.join("trees/.keep"), b"")?;
             }
-            require(
-                rel.starts_with("nodes") || rel.starts_with("trees"),
-                "unexpected starter file",
-            )?;
-            let to = path.join(rel);
-            match entry {
-                Entry::Dir => fs::create_dir(&to)?,
-                Entry::File(bytes) => new_file(&to, bytes)?,
-                Entry::FileRef { .. } => return Err("starter copy requires full source bytes".into()),
-                Entry::Link(target) => symlink(target, &to)?,
+            Starter::Native { dirs, files, links } => {
+                for dir in dirs {
+                    fs::create_dir(path.join(dir))?;
+                }
+                for (name, text) in files {
+                    new_file(&path.join(name), text.as_bytes())?;
+                }
+                for (name, target) in links {
+                    symlink(target, path.join(name))?;
+                }
+            }
+            Starter::Bundle(_) => {
+                let source = bundle.as_ref().unwrap();
+                copy_bundle_dir(&source.join("nodes"), &path.join("nodes"), false)?;
+                copy_bundle_dir(&source.join("trees"), &path.join("trees"), false)?;
             }
         }
-    }
-    if seed.is_none() {
-        new_file(&path.join("trees/.keep"), b"")?;
-    }
-    new_file(&path.join(".gitignore"), IGNORE.as_bytes())?;
-    let checked = check(policy, path)?;
-    if let Some(seed) = &seed {
-        require(
-            checked.version.as_deref() == Some(candidate_validation::version(seed)?.as_str()),
-            "copied source changed; preserve the incomplete new home",
-        )?;
-    }
-    // The checked store is complete before the pointer exists, so a pointer or
-    // exclude failure leaves an inspectable uncommitted home and never claims success.
-    let pointer = seed.as_ref().is_some_and(carries_pipeline);
-    if pointer {
-        write_pointer(path)?;
-    }
-    git(path, &["init", "--initial-branch=main"])?;
-    // Persist only the selected identity; future drafts share this local config.
-    git(path, &["config", "--local", "user.name", &author_name])?;
-    git(path, &["config", "--local", "user.email", &author_email])?;
-    exclude_local_artifacts(path, pointer, &[])?;
-    if !stage_initialized_home(path, seed.as_ref(), true)? {
+        new_file(&path.join(".gitignore"), IGNORE.as_bytes())?;
+        git(path, &["init", "--initial-branch=main"])?;
+        // Persist only the selected identity; future drafts share this local config.
+        git(path, &["config", "--local", "user.name", &author_name])?;
+        git(path, &["config", "--local", "user.email", &author_email])?;
+        git(path, &["add", "--", ".gitignore", "nodes", "trees"])?;
         let mut commit = git_command(path);
         commit
             .env("GIT_AUTHOR_NAME", &author_name)
@@ -523,19 +427,38 @@ pub fn init(policy: &Policy, path: &Path, starter: Option<&Path>) -> Result<Valu
             .env("GIT_COMMITTER_EMAIL", &author_email)
             .args(["commit", "-m", "knowledge: initialize local home"]);
         git_output(commit.output()?)?;
+        require(
+            git(path, &["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])?
+                == format!("{author_name}\n{author_email}\n{author_name}\n{author_email}"),
+            "initial commit identity differs from the selected name/email; preserve the home",
+        )?;
+        let head = git(path, &["rev-parse", "HEAD"])?;
+        git(path, &["checkout", "--detach", "--quiet"])?;
+        let (report, view) = candidate_validation::validate_git_commit(policy, path, &head)?;
+        require(report.status == "current", &report.cli_lean()?)?;
+        Ok((head, view.nodes.len(), carries_pipeline(&view)))
+    })();
+    let (commit, starter_nodes, pointer) = match initialized {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(path);
+            return Err(error);
+        }
+    };
+    exclude_local_artifacts(path, pointer, &[])?;
+    if pointer {
+        write_pointer(path)?;
     }
-    require(
-        git(path, &["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])?
-            == format!("{author_name}\n{author_email}\n{author_name}\n{author_email}"),
-        "initial commit identity differs from the selected name/email; preserve the home",
-    )?;
-    git(path, &["checkout", "--detach", "--quiet"])?;
     index::prepare(policy, path, None)?;
     crate::node_links::prepare(path)?;
     crate::skills::install_missing(path);
-    Ok(
-        json!({"home": fs::canonicalize(path)?, "created": true, "starter_nodes": seed.as_ref().map_or(0, |s| s.nodes.len()), "pointer": pointer.then_some(POINTER), "commit": git(path, &["rev-parse", "HEAD"])?}),
-    )
+    Ok(json!({
+        "home": fs::canonicalize(path)?,
+        "created": true,
+        "starter_nodes": starter_nodes,
+        "pointer": pointer.then_some(POINTER),
+        "commit": commit,
+    }))
 }
 
 pub fn worktree(policy: &Policy, home: &Path) -> Result<Value> {
@@ -627,7 +550,7 @@ pub fn advance(policy: &Policy, home: &Path) -> Result<Value> {
 mod submission;
 pub(crate) use submission::submit;
 pub use submission::{submit_received, submit_with_options};
-pub(crate) use submission::{compact_completed_journals, expire_draft, expire_repository_drafts, retained_submission};
+pub(crate) use submission::{expire_draft, expire_repository_drafts, retained_submission};
 
 fn reader_repository(home: &Path) -> Result<()> {
     use std::path::Component;
@@ -732,7 +655,7 @@ fn reader_state(home: &Path) -> Result<String> {
             } else {
                 "reader has authored or untracked changes"
             },
-            next_action: "Keep all files. Do not delete, move or ignore an unknown database to clear publication. Use sifttext accepted HOME to read saved knowledge while the owner decides what to do with the blocking work. Once the normal home is clean, retry the original submit arguments to finish advancement and draft cleanup.",
+            next_action: "Keep all files. Do not delete, move or ignore an unknown database to clear publication. Once the blocking work is preserved with its owner's permission and the normal home is clean, retry the original submit arguments to finish advancement and draft cleanup.",
         }.into());
     }
     crate::checked_publication::ignored_files(home, true)?;
@@ -820,7 +743,6 @@ fn advance_checked(
             if let Err(error) = index::retire_host_index(home) {
                 eprintln!("Unused host index retained: {error}");
             }
-            crate::scratch::retire_legacy_facts(home);
             version
         } else {
             index::refresh_current(home, prepared, version.map(|version| (tree.as_str(), version)))?
@@ -1275,12 +1197,6 @@ fn session_archive_lock(root: &Path) -> Result<fs::File> {
 }
 
 pub(crate) use submission::DraftLease;
-
-pub(crate) fn publication_gate(view: &Path) -> Result<fs::File> {
-    let mut gate = submission::lifecycle_lock(view, false)?;
-    submission::mark_git_lifecycle(&mut gate)?;
-    Ok(gate)
-}
 
 fn session_attachment_lock(home: &Path) -> Result<(PathBuf, (fs::File, Option<fs::File>))> {
     // Before .git classification, and retained through every Store mutation.

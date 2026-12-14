@@ -31,7 +31,7 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn add(&mut self, path: &str, source: &Source, content: Option<&[u8]>) -> Result<()> {
         let digest = content.map(Sha256::digest);
-        if crate::coherent_capture::authored_path(Path::new(path)) {
+        if crate::authored_path(Path::new(path)) {
             let part = match (source.kind, digest.as_ref()) {
                 (0, None) => Part::Directory,
                 (1, Some(hash)) => Part::File {

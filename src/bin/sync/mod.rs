@@ -586,6 +586,8 @@ fn scoped_history(store: &Store, revision: &str, scope: HistoryScope<'_>) -> Res
             };
             let allowed = match parts.as_slice() {
                 [".gitignore"] | ["nodes", ".keep"] | ["trees", ".keep"] => regular,
+                // Historical pre-November commits still contain children.order; keep
+                // allowlisted while history_scope walks full rev-list on new devices.
                 ["nodes", id, "node.md" | "children.order"] => regular && uuid(id),
                 ["nodes", id, "session-sources.json"] => received && regular && uuid(id),
                 ["nodes", id, "children", ".keep"] => regular && uuid(id),

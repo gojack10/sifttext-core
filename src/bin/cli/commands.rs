@@ -66,7 +66,6 @@ const GROUPS: &[Group] = &[
         commands: &[
             command("worktree HOME [--for-import]", "Allocate a private draft; imports defer its search index"),
             command("create WORKTREE NAME SUMMARY [PARENT_UUID]", "Create a root or child"),
-            command("normalize BEFORE WORKTREE [EXPLICIT_UUID ...] [-y]", "Apply draft status changes"),
             command("submit REPO DRAFT COMMIT BASE [WORK_PACKET.json] [EXPLICIT_UUID ... | --received-statuses] [--skip-epistemic-check | --accept-despite-findings] [-y]", "Publish a draft. Hosted review requires its work packet. Either override requires the user's explicit approval for this save."),
             command("trial-enable HOME", "Upload each save's chat, as the trial requires"),
             command("trial-upload HOME CHAT_FILE", "Upload this conversation's chat file (128 MiB per file; 5 GB per account)"),
@@ -74,7 +73,6 @@ const GROUPS: &[Group] = &[
             command("trial-preview CHAT_LINK...", "Show each linked Claude chat's title and dates; uploads nothing"),
             command("cloud-thread list [--all]", "List ChatGPT Work cloud threads using local OpenAI credentials").full_help_only(),
             command("cloud-thread export THREAD_ID [-o FILE]", "Export a cloud ChatGPT Work thread as Drafter-parseable Codex rollout JSONL").full_help_only(),
-            command("accepted REPO [-y]", "Open the checked accepted view"),
             command("advance HOME", "Fast-forward a clean home"),
         ],
     },

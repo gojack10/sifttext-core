@@ -105,7 +105,7 @@ fn capture(connection: &Connection, home: &Path, proposal: &Proposal) -> Result<
     let mut ids = BTreeSet::new();
     for path in paths.split(|b| *b == 0).filter(|b| !b.is_empty()) {
         let path = std::str::from_utf8(path)?;
-        if !crate::coherent_capture::authored_path(Path::new(path)) { continue }
+        if !crate::authored_path(Path::new(path)) { continue }
         let parts: Vec<_> = path.split('/').collect();
         match parts.as_slice() {
             ["nodes", id, ..] if crate::uuid(id) => { ids.insert((*id).to_owned()); },

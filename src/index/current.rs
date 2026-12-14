@@ -136,7 +136,7 @@ fn version(
             }
             _ => return Err("invalid source kind".into()),
         };
-        if accepted_version.is_none() && crate::coherent_capture::authored_path(p) {
+        if accepted_version.is_none() && crate::authored_path(p) {
             let part = match source.kind {
                 0 => Part::Directory,
                 1 => Part::File { len: source.size, hash: hash.as_ref().ok_or("missing file hash")? },

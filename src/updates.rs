@@ -1156,7 +1156,6 @@ fn merge_knowledge(
     submission: &mut Option<Value>,
 ) -> Result<Value> {
     let baseline = state.baseline.clone();
-    local::check(policy, kb)?;
     // Form the official revision from the previous upstream in a private Git
     // index. Failed imports cannot strand a registered worktree or customer index.
     let stage = tempfile::tempdir_in(root)?;
@@ -1180,6 +1179,8 @@ fn merge_knowledge(
         Some(base) => import(&["commit-tree", &tree, "-p", base, "-m", &message])?,
         None => import(&["commit-tree", &tree, "-m", &message])?,
     };
+    let (report, _) = crate::candidate_validation::validate_git_commit(policy, &state.home, &upstream)?;
+    require(report.status == "current", &report.cli_lean()?)?;
     git(&state.home, &["update-ref", "refs/sifttext/upstream-candidate", &upstream])?;
     let allocation = local::worktree(&policy, &state.home)?;
     let draft = PathBuf::from(allocation["worktree"].as_str().ok_or("missing draft")?);
@@ -1558,23 +1559,6 @@ pub fn update_with_submission_receipt(
         fs::remove_file(root.join("activation.json"))?;
         retire_releases(root, &state);
     }
-    if mode == "--recover" {
-        if state
-            .pending
-            .as_ref()
-            .and_then(|p| p.commit.as_ref())
-            .is_some_and(|commit| {
-                git(
-                    &state.home,
-                    &["merge-base", "--is-ancestor", commit, "refs/heads/main"],
-                )
-                .is_ok()
-            })
-        {
-            return resume(root, &mut state, &mut preflight, submission);
-        }
-        return Ok(json!({"status":"recovered"}));
-    }
     if mode == "--resume" {
         if recovering {
             return Ok(
@@ -1611,9 +1595,6 @@ pub fn update_with_submission_receipt(
     Ok(result)
 }
 fn status_changes(before: &Path, after: &Path) -> Result<BTreeSet<String>> {
-    use std::io::{BufRead, BufReader, Read};
-    use std::os::unix::fs::MetadataExt;
-
     let status = |root: &Path, id: &str| -> Result<Option<String>> {
         crate::real_dir(&root.join("nodes"))?;
         let dir = root.join("nodes").join(id);
@@ -1622,29 +1603,18 @@ fn status_changes(before: &Path, after: &Path) -> Result<BTreeSet<String>> {
             Err(error) => return Err(error.into()),
             Ok(_) => crate::real_dir(&dir)?,
         }
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join("node.md"))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let meta = file.metadata()?;
-        require(meta.is_file() && meta.nlink() == 1 && meta.len() <= crate::LIMIT as u64,
-            "unsafe or oversized rollback node")?;
-        let mut reader = BufReader::new(file.take(crate::LIMIT as u64 + 1));
-        let mut header = String::new();
-        loop {
-            let start = header.len();
-            require(reader.read_line(&mut header)? != 0 && header.len() <= crate::LIMIT,
-                "missing or oversized rollback node header")?;
-            if start != 0 && header[start..].trim_end_matches(['\r', '\n']) == "---" {
-                break;
+        let bytes = match crate::read_regular(&dir.join("node.md")) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
             }
-        }
-        let parsed = crate::markdown(&header)?;
+            Err(error) => return Err(error),
+        };
+        let parsed = crate::markdown(std::str::from_utf8(&bytes)?)?;
         require(parsed.authored.id == id, "rollback node identity differs from its path")?;
         Ok(Some(parsed.fields.get("status").ok_or("missing status")?.to_string()))
     };

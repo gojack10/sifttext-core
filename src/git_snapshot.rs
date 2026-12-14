@@ -1,9 +1,8 @@
 //! Compact immutable authored Git inputs. Object bytes are never hydrated as a Store.
 use crate::{
-    Graph, Policy, Result, WireNode,
+    Graph, Policy, Result, WireNode, authored_path,
     candidate_validation::{intrinsic_fields, structural_guard},
-    coherent_capture::{authored_path, node_markdown},
-    require, source_error,
+    node_markdown, require, source_error,
     source_version::{self, Part},
     status::State,
     uuid,

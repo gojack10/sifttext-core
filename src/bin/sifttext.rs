@@ -8,7 +8,6 @@ mod onboarding;
 use serde_json::json;
 use sifttext_file_graph::{Policy, Result, local};
 use std::{
-    collections::BTreeSet,
     fs,
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
@@ -189,9 +188,7 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
         };
         return account::run(command, resource);
     }
-    if args.first().is_some_and(|cmd| sifttext_file_graph::hosted_checks::is_command(cmd))
-        && args.first().is_some_and(|cmd| cmd != "epistemic-check")
-    {
+    if args.first().is_some_and(|cmd| sifttext_file_graph::hosted_checks::is_command(cmd)) {
         return sifttext_file_graph::hosted_checks::run(&args);
     }
     if args
@@ -728,31 +725,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
             fs::write(state_dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
             json!({"status": "trial_enabled", "chat_upload_required": true})
         }
-        [cmd, repo, rest @ ..] if cmd == "accepted" && (rest.is_empty() || rest == ["-y"]) => {
-            let force = !rest.is_empty();
-            let receipt = sifttext_file_graph::checked_publication::submit(
-                &policy,
-                &sifttext_file_graph::checked_publication::Request {
-                    repo: repo.into(),
-                    accepted_ref: "refs/heads/main".into(),
-                    draft: None,
-                    commit: None,
-                    base: None,
-                    explicit: BTreeSet::new(),
-                },
-            );
-            print_large_return(
-                &format!(
-                    "{}\n",
-                    render_publication_receipt(&receipt)?
-                ),
-                force || receipt.status == "current",
-            )?;
-            if receipt.status != "current" {
-                return Err("accepted view unavailable; retain existing files".into());
-            }
-            return Ok(());
-        }
         [cmd, home] if cmd == "advance" => {
             let receipt = local::advance(&policy, Path::new(home))?;
             sifttext_file_graph::updates::prepare_incoming(Path::new(home))?;
@@ -807,23 +779,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
                 rest.first().map(String::as_str),
             )?;
             json!({"id":created["id"],"path":created["path"]})
-        }
-        [cmd, before, after, rest @ ..] if cmd == "normalize" => {
-            let force = rest.last().is_some_and(|arg| arg == "-y");
-            let explicit = if force { &rest[..rest.len() - 1] } else { rest };
-            let normalized = sifttext_file_graph::status::normalize_with_preflight(
-                &policy,
-                Path::new(before),
-                Path::new(after),
-                &explicit.iter().cloned().collect(),
-                |receipt| {
-                    check_large_return(
-                        &format!("{}\n", render_cli_receipt(&receipt.cli_json())?),
-                        force,
-                    )
-                },
-            )?;
-            normalized.cli_json()
         }
         [cmd, path, rest @ ..] if cmd == "index" => {
             let output = match rest {
@@ -1124,9 +1079,7 @@ fn absolute(path: &str) -> Result<PathBuf> {
 }
 
 fn main() {
-    let worktree_review = std::env::args().nth(1).as_deref() == Some("epistemic-check")
-        && std::env::args().nth(2).as_deref() == Some("--worktree");
-    let authentication = !worktree_review && std::env::args()
+    let authentication = std::env::args()
         .nth(1)
         .is_some_and(|arg| account::is_command(&arg) || sifttext_file_graph::hosted_checks::is_command(&arg));
     let updating = std::env::args().nth(1).is_some_and(|arg| arg == "update");

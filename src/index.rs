@@ -114,7 +114,6 @@ fn processing_identity() -> &'static str {
             concat!(
                 "sifttext-index/1;o200k_base;tiktoken-rs/0.6.0;",
                 include_str!("lib.rs"),
-                include_str!("coherent_capture.rs"),
                 include_str!("index.rs"),
                 include_str!("index/current.rs"),
                 include_str!("index/fresh.rs"),
@@ -130,7 +129,6 @@ fn processing_identity() -> &'static str {
                 include_str!("status.rs"),
                 include_str!("search.rs"),
                 include_str!("search_document.rs"),
-                include_str!("token_metadata.rs"),
                 include_str!("token_count.rs"),
                 include_str!("vendor/leviathan/search.rs"),
                 include_str!("vendor/leviathan/query_text.rs"),
@@ -166,21 +164,11 @@ fn identity(path: &Path) -> Result<Identity> {
 /// Ordinary reads only refresh Git-detected edits against an already compatible cache.
 pub(crate) fn prepare(policy: &Policy, path: &Path, donor: Option<&Path>) -> Result<Value> {
     let (version, nodes) = current::prepare(policy, path, donor)?;
-    crate::scratch::retire_legacy_facts(path);
     if let Ok(home) = fs::canonicalize(path) {
         let common = home.join(".git");
         if fs::symlink_metadata(&common).is_ok_and(|entry| entry.is_dir()) {
             if let Err(error) = crate::scratch::retire_repository_worktrees(&home) {
                 eprintln!("Draft expiry deferred for {}: {error}", home.display());
-            }
-            if let Err(error) = crate::retire_graph_markers(&common) {
-                eprintln!("Old graph markers retained in {}: {error}", home.display());
-            }
-            if let Err(error) = crate::hosted_checks::retire_node_results(&common) {
-                eprintln!("Duplicate check receipts retained in {}: {error}", home.display());
-            }
-            if let Err(error) = crate::local::compact_completed_journals(&common) {
-                eprintln!("Completed save journal cleanup deferred in {}: {error}", home.display());
             }
             crate::local::maintain_git(&home);
         }

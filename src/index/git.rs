@@ -65,7 +65,7 @@ fn validate(path: &Path, source: &Source) -> Result<()> {
         ["nodes" | "trees", ".keep"] => source.kind == 1 && source.size == 0,
         ["nodes", id] if crate::uuid(id) => source.kind == 0,
         ["nodes", id, "children"] if crate::uuid(id) => source.kind == 0,
-        ["nodes", id, "node.md" | "children.order"] if crate::uuid(id) => source.kind == 1,
+        ["nodes", id, "node.md"] if crate::uuid(id) => source.kind == 1,
         ["nodes", id, "children", ".keep"] if crate::uuid(id) => source.kind == 1 && source.size == 0,
         ["nodes", id, "children", child] if crate::uuid(id) && crate::uuid(child) => source.kind == 2,
         ["trees", id] if crate::uuid(id) => source.kind == 2,
@@ -463,7 +463,7 @@ impl Snapshot {
             require(!record[..2].iter().any(|b| matches!(b, b'U' | b'R' | b'C'))
                 && &record[..2] != b"AA" && &record[..2] != b"DD", "unmerged Git working inputs")?;
             let path = PathBuf::from(std::str::from_utf8(&record[3..])?);
-            if !crate::coherent_capture::authored_path(&path) && path != Path::new("nodes") { continue }
+            if !crate::authored_path(&path) && path != Path::new("nodes") { continue }
             let source = match fingerprint(root, &path)? {
                 Some(source) => Some(source),
                 None if !record[..2].contains(&b'D') => skipped_source(root, &path)?,
@@ -566,7 +566,7 @@ impl Snapshot {
                     let listing = output(root, &args)?;
                     for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
                         let (header, path) = std::str::from_utf8(record)?.split_once('\t').ok_or("malformed Git tree entry")?;
-                        if !crate::coherent_capture::authored_path(Path::new(path)) { continue }
+                        if !crate::authored_path(Path::new(path)) { continue }
                         let words: Vec<_> = header.split_ascii_whitespace().collect();
                         require(words.len() == 4 && words[1] == "blob", "unsupported Git source entry")?;
                         let kind = match words[0] { "100644" => 1, "120000" => 2, _ => return Err("unsupported Git source mode".into()) };

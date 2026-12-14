@@ -111,7 +111,7 @@ fn decode(pipe: impl Read) -> Result<Packet> {
             (0, ["nodes" | "trees"]) => true,
             (0, ["nodes", id]) | (0, ["nodes", id, "children"]) => crate::uuid(id),
             (1, ["nodes" | "trees", ".keep"]) => len == 0,
-            (1, ["nodes", id, "node.md" | "children.order"]) => crate::uuid(id),
+            (1, ["nodes", id, "node.md"]) => crate::uuid(id),
             (1, ["nodes", id, "children", ".keep"]) => crate::uuid(id) && len == 0,
             (2, ["trees", id]) => crate::uuid(id),
             (2, ["nodes", id, "children", child]) => crate::uuid(id) && crate::uuid(child),
@@ -135,7 +135,7 @@ fn decode(pipe: impl Read) -> Result<Packet> {
         });
     }
     // All paths are canonical and have been validated above. The source fold
-    // uses component order (children/UUID precedes children.order).
+    // uses component order (children/UUID precedes node.md).
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     require(
         !entries.windows(2).any(|w| w[0].path == w[1].path),

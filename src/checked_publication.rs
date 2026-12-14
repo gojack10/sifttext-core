@@ -1,12 +1,9 @@
 //! Cooperative local Git publication. Git merges authored files; caches never merge.
-//! The accepted branch must not be checked out. `save` checks the submitted draft;
-//! the low-level `submit` retains its detached-view recovery/observer contract.
+//! The accepted branch must not be checked out. `save` and `review` check the submitted draft.
 mod ceiling;
 mod lifetime;
-mod owned;
-use crate::{Policy, Result, candidate_validation as gate, index, require};
+use crate::{Policy, Result, candidate_validation as gate, require};
 pub(crate) use lifetime::Custody;
-use owned::WorkingView;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +19,7 @@ use std::{
 pub struct Request {
     pub repo: PathBuf,
     pub accepted_ref: String,
-    /// Registered, clean worktree with HEAD at the retained commit. None recovers accepted main.
+    /// Registered, clean worktree with HEAD at the retained commit.
     pub draft: Option<PathBuf>,
     pub commit: Option<String>,
     pub base: Option<String>,
@@ -50,8 +47,6 @@ pub struct Receipt {
     pub(crate) semantic_check: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hosted_check: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) lifecycle: Vec<owned::Note>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,19 +60,13 @@ pub struct Receipt {
 pub fn cli_json(receipt: &impl Serialize) -> Result<String> {
     use serde_json::json;
     let value = serde_json::to_value(receipt)?;
-    let saved = value.get("home").is_some();
     let mut output = if value["status"] == "reviewed" {
         json!({"status":"reviewed", "candidate":value["candidate"], "tree":value["tree"],
             "version":value["version"], "published":false})
     } else if value["status"] == "current" {
-        if saved {
-            json!({"status":if value["check"] == "published_checked_candidate" {"saved"} else {"recovered"},
-                "accepted":value["candidate"], "version":value["version"],
-                "home":value["home"], "worktree_removed":value["worktree_removed"]})
-        } else {
-            json!({"status":"ready", "accepted":value["candidate"],
-                "version":value["version"], "view":value["view"], "home_advanced":false})
-        }
+        json!({"status":if value["check"] == "published_checked_candidate" {"saved"} else {"recovered"},
+            "accepted":value["candidate"], "version":value["version"],
+            "home":value["home"], "worktree_removed":value["worktree_removed"]})
     } else {
         // A failed conditional ref update is not evidence that nothing changed.
         let status = if value["published"] == true || value["publication"] == "accepted_incomplete"
@@ -113,19 +102,13 @@ pub fn cli_json(receipt: &impl Serialize) -> Result<String> {
             gate::customer_report(&mut validation);
             failure["validation"] = validation;
         }
-        for key in ["failure_kind", "failure_operation", "failure_stage", "problem", "lifecycle", "next_action"] {
+        for key in ["failure_kind", "failure_operation", "failure_stage", "problem", "next_action"] {
             if !value[key].is_null() {
                 failure[key] = value[key].clone();
             }
         }
         failure
     };
-    if let Some(notes) = value.get("lifecycle").and_then(|v| v.as_array()) {
-        let incomplete: Vec<_> = notes.iter().filter(|n| n["cleanup"] != "removed").collect();
-        if !incomplete.is_empty() {
-            output["lifecycle"] = serde_json::to_value(incomplete)?;
-        }
-    }
     output["semantic_check"] = value.get("semantic_check").cloned().unwrap_or(json!("deferred"));
     if std::env::var("SIFTTEXT_RECEIPT_FORMAT").as_deref() == Ok("json") {
         if let Some(check) = value.get("hosted_check") {
@@ -189,7 +172,30 @@ pub(crate) fn failure_operation(error: &(dyn std::error::Error + 'static)) -> Op
         .or_else(|| error.source().and_then(failure_operation))
 }
 pub(crate) fn failure_kind(error: &dyn std::fmt::Display) -> &'static str {
-    owned::error_kind(error)
+    let s = error.to_string();
+    if s.contains("save busy") {
+        "busy"
+    } else if s.contains("termination unconfirmed") {
+        if s.contains("timeout") {
+            "timeout_termination_unconfirmed"
+        } else if s.contains("pipe") {
+            "pipe_failure_termination_unconfirmed"
+        } else if s.contains("resource limit") {
+            "output_limit_termination_unconfirmed"
+        } else {
+            "termination_unconfirmed"
+        }
+    } else if s.contains("timeout") {
+        "timeout"
+    } else if s.contains("resource limit") {
+        "output_limit"
+    } else if s.contains("pipe") {
+        "pipe_failure"
+    } else if s.contains("Git operation rejected") {
+        "git_nonzero"
+    } else {
+        "validation_or_io"
+    }
 }
 pub(crate) fn require_git_success(operation: &str, status: std::process::ExitStatus) -> Result<()> {
     if status.success() { Ok(()) } else { Err(lifetime::nonzero(operation, status)) }
@@ -308,12 +314,9 @@ fn ignored_entry(root: &Path, path: &Path, durable_home: bool) -> Result<()> {
     }
     if metadata.is_dir() {
         let known = match parts.as_slice() {
-            [".sifttext"] | [".sifttext", "outlines"] | [".sifttext", "outline-stage"]
-            | [".sifttext", "trial"] | [".sifttext", "trial", "chats"] => true,
-            [".sifttext", "outlines", id] => crate::uuid(id),
-            // Git collapses a deleted owner's remaining ignored cache files into
-            // this directory. Check every leaf; native indexing still requires
-            // exact cached-byte ownership before retiring source-less outlines.
+            [".sifttext"] | [".sifttext", "trial"] | [".sifttext", "trial", "chats"] => true,
+            // Git collapses a deleted owner's remaining ignored navigation links
+            // into this directory until node_links::update retires them.
             ["nodes", id] => durable_home && crate::uuid(id),
             ["nodes", id, "artifacts"] | ["nodes", id, "artifacts", "chats"] => crate::uuid(id),
             _ => false,
@@ -329,13 +332,11 @@ fn ignored_entry(root: &Path, path: &Path, durable_home: bool) -> Result<()> {
         "ignored entry is not a disposable regular file; preserve it before submitting",
     )?;
     require(
-        crate::token_metadata::derived(path)
-            || disposable_outline(path)
-            // Durable-home operation state survives reader advancement. It is
-            // not disposable draft data: the importer owns journal retirement
-            // and holds its lock through publication and finishing.
-            || (durable_home && (path == Path::new(".sifttext/trial/chat-upload.json")
-                || matches!(parts.as_slice(), [".sifttext", "trial", "chats", _])))
+        // Durable-home operation state survives reader advancement. It is
+        // not disposable draft data: the importer owns journal retirement
+        // and holds its lock through publication and finishing.
+        (durable_home && (path == Path::new(".sifttext/trial/chat-upload.json")
+            || matches!(parts.as_slice(), [".sifttext", "trial", "chats", _])))
             || (durable_home && path == Path::new(".sifttext/config.json"))
             || [
                 ".sifttext/index.sqlite",
@@ -492,30 +493,7 @@ pub(crate) fn native_index_guard(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-// Namespace membership alone does not make an ignored user file disposable.
-fn disposable_outline(path: &Path) -> bool {
-    let parts: Vec<_> = path.iter().filter_map(|s| s.to_str()).collect();
-    match parts.as_slice() {
-        ["nodes", id, name] | [".sifttext", "outlines", id, name] => {
-            crate::uuid(id)
-                && [
-                    "outline.lean",
-                    "outline.full.lean",
-                    "outline.lean.meta.json",
-                    "outline.full.lean.meta.json",
-                ]
-                .contains(name)
-        }
-        // NamedTempFile's pinned default: .tmp followed by six random characters.
-        [".sifttext", "outline-stage", name] => {
-            name.len() == 10
-                && name.starts_with(".tmp")
-                && name[4..].bytes().all(|b| b.is_ascii_alphanumeric())
-        }
-        _ => false,
-    }
-}
-fn accepted(repo: &Path, reference: &str) -> Result<String> {
+pub(crate) fn accepted(repo: &Path, reference: &str) -> Result<String> {
     require(
         reference.starts_with("refs/heads/"),
         "accepted ref must be a full branch ref",
@@ -545,7 +523,7 @@ fn accepted(repo: &Path, reference: &str) -> Result<String> {
     )?;
     Ok(tip.to_owned())
 }
-fn authored_tree(repo: &Path, revision: &str) -> Result<()> {
+pub(crate) fn authored_tree(repo: &Path, revision: &str) -> Result<()> {
     let tree = run(repo, &["ls-tree", "-rz", revision])?;
     require(tree.status.success(), "unknown tree")?;
     for record in tree.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
@@ -558,7 +536,7 @@ fn authored_tree(repo: &Path, revision: &str) -> Result<()> {
             [".gitignore"] => regular,
             ["trees", ".keep"] | ["nodes", ".keep"] => regular,
             ["trees", id] => link && crate::uuid(id),
-            ["nodes", id, "node.md" | "children.order" | "session-sources.json"] => {
+            ["nodes", id, "node.md" | "session-sources.json"] => {
                 regular && crate::uuid(id)
             }
             ["nodes", id, "children", ".keep"] => regular && crate::uuid(id),
@@ -569,32 +547,13 @@ fn authored_tree(repo: &Path, revision: &str) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn expire_scratch_views(root: &Path, now: std::time::SystemTime) -> Result<()> {
-    owned::expire(root, now)
-}
-
-/// Retire a matching verified retained reader through the same exact finish
-/// used for disposable views. This never adopts an unrecorded legacy view.
-pub(crate) fn remove_owned_view(
-    repo: &Path,
-    receipt: &Receipt,
-    identity: &fs::Metadata,
-) -> Result<()> {
-    owned::remove_returned(repo, receipt, identity)
-}
-
-/// Submit once, or recover the currently accepted ref. No caller pull or checkout
-/// modification. Errors fail closed; a post-CAS error is explicitly unavailable.
-pub fn submit(policy: &Policy, request: &Request) -> Receipt {
-    submit_inner(policy, request, false, None, &mut |_, _| Ok(()), None, None, false, Default::default(), false)
-}
 
 /// Prepare and review the same immutable combination used by submission without
 /// advancing the accepted ref. Any normalization remains in the retained draft;
 /// the returned candidate is the commit to render and submit under the user's save trigger.
 pub fn review(policy: &Policy, request: &Request, work_packet: &Path) -> Receipt {
     let review = crate::hosted_checks::PublicationReview { work_packet: Some(work_packet), ..Default::default() };
-    submit_inner(policy, request, true, None, &mut |_, _| Ok(()), None, None, false, review, true)
+    submit_inner(policy, request, None, &mut |_, _| Ok(()), None, None, false, review, true)
 }
 
 pub(crate) fn save_prepared_leased(
@@ -608,7 +567,7 @@ pub(crate) fn save_prepared_leased(
     mut record: impl FnMut(&str, &str) -> Result<()>,
 ) -> Receipt {
     submit_inner(
-        policy, request, true, previous_heads, &mut record, Some(lease), reader, received,
+        policy, request, previous_heads, &mut record, Some(lease), reader, received,
         review, false,
     )
 }
@@ -616,7 +575,6 @@ pub(crate) fn save_prepared_leased(
 fn submit_inner(
     policy: &Policy,
     request: &Request,
-    in_draft: bool,
     previous_heads: Option<(&str, &str)>,
     record: &mut dyn FnMut(&str, &str) -> Result<()>,
     lease: Option<&crate::local::DraftLease>,
@@ -642,46 +600,38 @@ fn submit_inner(
         graph_checks: vec![],
         semantic_check: "deferred",
         hosted_check: None,
-        lifecycle: vec![],
         failure_kind: None,
         failure_operation: None,
         problem: None,
         elapsed_ms: 0,
     };
-    let notes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let result = (|| -> Result<()> {
         // Every library entry owns custody too. The completion layer passes its
         // existing lease so the lock stays held through normal-home finishing.
         let owned;
+        let draft = request.draft.as_deref().ok_or("save requires a draft")?;
         let lease = if let Some(lease) = lease {
-            Some(lease)
-        } else if let Some(draft) = &request.draft {
-            owned = crate::local::DraftLease::acquire(&request.repo, draft)?;
-            Some(&owned)
+            lease
         } else {
-            None
+            owned = crate::local::DraftLease::acquire(&request.repo, draft)?;
+            &owned
         };
-        if let Some(lease) = lease {
-            lease.check(&request.repo, request.draft.as_deref())?;
-        }
-        let _custody = lease.map(|l| l.custody()).transpose()?;
+        lease.check(&request.repo, Some(draft))?;
+        let _custody = lease.custody()?;
         execute(
             policy,
             request,
             &mut receipt,
-            in_draft,
             previous_heads,
             record,
-            &notes,
             reader,
             received,
             review,
             review_only,
         )
     })();
-    receipt.lifecycle = notes.take();
     receipt.problem = result.as_ref().err().map(|e|
-        crate::source_error::PublicationProblem::from_error(e.as_ref(), owned::error_kind(e)));
+        crate::source_error::PublicationProblem::from_error(e.as_ref(), failure_kind(e)));
     receipt.failure_kind = receipt.problem.as_ref().map(|p| p.kind);
     receipt.failure_operation = result.as_ref().err()
         .and_then(|error| failure_operation(error.as_ref()));
@@ -750,16 +700,14 @@ fn execute(
     policy: &Policy,
     q: &Request,
     r: &mut Receipt,
-    in_draft: bool,
     previous_heads: Option<(&str, &str)>,
     record: &mut dyn FnMut(&str, &str) -> Result<()>,
-    notes: &owned::Notes,
     reader: Option<&mut crate::git_snapshot::GitReader>,
     received: bool,
     review: crate::hosted_checks::PublicationReview<'_>,
     review_only: bool,
 ) -> Result<()> {
-    require(!in_draft || q.draft.is_some(), "save requires a draft")?;
+    let draft_path = q.draft.as_ref().ok_or("save requires a draft")?;
     crate::real_dir(&q.repo)?;
     let repo = fs::canonicalize(&q.repo)?;
     let common = PathBuf::from(git(
@@ -777,83 +725,67 @@ fn execute(
     let main = accepted(&repo, &q.accepted_ref)?;
     authored_tree(&repo, &main)?;
     r.accepted_before = Some(main.clone());
-    let draft = if let Some(path) = &q.draft {
-        crate::real_dir(path)?;
-        let path = fs::canonicalize(path)?;
+    crate::real_dir(draft_path)?;
+    let view = fs::canonicalize(draft_path)?;
+    require(
+        git(
+            &view,
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+        )? == view.to_str().ok_or("non-UTF-8 worktree path")?,
+        "draft must be a worktree root",
+    )?;
+    let own = PathBuf::from(git(
+        &view,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    require(
+        fs::canonicalize(own)? == common,
+        "cross-repository submission",
+    )?;
+    let registered = run(&repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let entry = format!("worktree {}", view.to_str().ok_or("non-UTF-8 path")?);
+    require(
+        registered.status.success()
+            && registered
+                .stdout
+                .split(|b| *b == 0)
+                .any(|field| field == entry.as_bytes()),
+        "unregistered draft worktree",
+    )?;
+    let sha = commit(&repo, q.commit.as_deref().ok_or("missing commit")?)?;
+    let base = commit(&repo, q.base.as_deref().ok_or("missing base")?)?;
+    require(
+        run(&repo, &["merge-base", "--is-ancestor", &base, &sha])?
+            .status
+            .success()
+            && run(&repo, &["merge-base", "--is-ancestor", &base, &main])?
+                .status
+                .success(),
+        "unrelated base",
+    )?;
+    let head = git(&view, &["rev-parse", "HEAD"])?;
+    if head != sha {
+        // Resume only an accepted descendant or the caller's exact journaled
+        // preparation. An arbitrary user-created descendant still refuses.
         require(
-            git(
-                &path,
-                &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-            )? == path.to_str().ok_or("non-UTF-8 worktree path")?,
-            "draft must be a worktree root",
-        )?;
-        let own = PathBuf::from(git(
-            &path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?);
-        require(
-            fs::canonicalize(own)? == common,
-            "cross-repository submission",
-        )?;
-        let registered = run(&repo, &["worktree", "list", "--porcelain", "-z"])?;
-        let entry = format!("worktree {}", path.to_str().ok_or("non-UTF-8 path")?);
-        require(
-            registered.status.success()
-                && registered
-                    .stdout
-                    .split(|b| *b == 0)
-                    .any(|field| field == entry.as_bytes()),
-            "unregistered draft worktree",
-        )?;
-        let sha = commit(&repo, q.commit.as_deref().ok_or("missing commit")?)?;
-        let base = commit(&repo, q.base.as_deref().ok_or("missing base")?)?;
-        require(
-            run(&repo, &["merge-base", "--is-ancestor", &base, &sha])?
+            run(&repo, &["merge-base", "--is-ancestor", &sha, &head])?
                 .status
                 .success()
-                && run(&repo, &["merge-base", "--is-ancestor", &base, &main])?
-                    .status
-                    .success(),
-            "unrelated base",
+                && (previous_heads.is_some_and(|(from, to)| head == from || head == to)
+                    || run(&repo, &["merge-base", "--is-ancestor", &head, &main])?
+                        .status
+                        .success()),
+            "unaccepted draft HEAD changed; repair and resubmit explicitly",
         )?;
-        let head = git(&path, &["rev-parse", "HEAD"])?;
-        if in_draft && head != sha {
-            // Resume only an accepted descendant or the caller's exact journaled
-            // preparation. An arbitrary user-created descendant still refuses.
-            require(
-                run(&repo, &["merge-base", "--is-ancestor", &sha, &head])?
-                    .status
-                    .success()
-                    && (previous_heads.is_some_and(|(from, to)| head == from || head == to)
-                        || run(&repo, &["merge-base", "--is-ancestor", &head, &main])?
-                            .status
-                            .success()),
-                "unaccepted draft HEAD changed; repair and resubmit explicitly",
-            )?;
-        }
-        clean_draft(&path, if in_draft { &head } else { &sha })?;
-        let branch = git(&path, &["symbolic-ref", "--quiet", "HEAD"])?;
-        require(branch != q.accepted_ref, "draft is accepted branch")?;
-        r.draft_branch = Some(branch);
-        if sha != main {
-            authored_tree(&repo, &sha)?;
-        }
-        Some(path)
-    } else {
-        require(
-            q.commit.is_none() && q.base.is_none() && q.explicit.is_empty(),
-            "invalid recovery request",
-        )?;
-        None
-    };
-    crate::scratch::cleanup_legacy_publications(&common, false);
-    let root = crate::scratch::publications(&common)?;
-    // Normal publication reads immutable Git objects, not retained view donors.
-    // Recovering unrelated historical views is not part of saving this draft.
-    if !in_draft {
-        owned::recover(&repo, &root, notes)?;
     }
-    r.check = "owned_view_setup";
+    clean_draft(&view, &head)?;
+    let branch = git(&view, &["symbolic-ref", "--quiet", "HEAD"])?;
+    require(branch != q.accepted_ref, "draft is accepted branch")?;
+    r.draft_branch = Some(branch);
+    if sha != main {
+        authored_tree(&repo, &sha)?;
+    }
+    r.check = "reader_setup";
     let mut owned_reader = if reader.is_none() {
         Some(crate::git_snapshot::GitReader::new(policy, &repo)?)
     } else { None };
@@ -861,114 +793,61 @@ fn execute(
     require(reader.repo == repo && reader.policy_identity == policy.validation_identity()?,
         "prepared Git reader does not match publication")?;
     let before = reader.view(&main)?;
-    // The lifecycle refreshes the real home's existing derived state after
-    // acceptance. Do not hydrate donors or build a second full temporary index.
-    let candidate = if in_draft {
-        None
-    } else {
-        Some(WorkingView::new(&repo, &root, &main, notes)?)
-    };
-    let view = if in_draft {
-        draft.as_ref().ok_or("missing draft")?
-    } else {
-        &candidate.as_ref().ok_or("missing candidate")?.path
-    };
-    let resumed = if in_draft {
-        Some(git(view, &["rev-parse", "HEAD"])?)
-    } else {
-        None
-    };
-    let submitted = resumed.as_deref().or(q.commit.as_deref()).unwrap_or(&main);
-    let already = run(&repo, &["merge-base", "--is-ancestor", submitted, &main])?
+    let submitted = head;
+    let already = run(&repo, &["merge-base", "--is-ancestor", &submitted, &main])?
         .status
         .success();
-    let mut sha = if in_draft {
-        if already {
-            main.clone()
-        } else if run(&repo, &["merge-base", "--is-ancestor", &main, submitted])?
-            .status
-            .success()
-        {
-            submitted.to_owned()
-        } else {
-            r.check = "git_file_conflict";
-            require(
-                run(
-                    view,
-                    &[
-                        "merge",
-                        "--no-commit",
-                        "--no-ff",
-                        "--no-edit",
-                        "--no-overwrite-ignore",
-                        &main,
-                    ],
-                )?
-                .status
-                .success(),
-                "Git conflict",
-            )?;
-            let tree = git(view, &["write-tree"])?;
-            let metadata = git(
-                view,
-                &[
-                    "log",
-                    "-1",
-                    "--format=%an%x00%ae%x00%(trailers:key=Co-authored-by)",
-                    submitted,
-                ],
-            )?;
-            let mut cmd = command(view, &["commit-tree", &tree, "-p", submitted, "-p", &main]);
-            crate::checked_publication_attribution::integration_commit(&mut cmd, &metadata)?;
-            let out = run_command(cmd)?;
-            require(out.status.success(), "integration commit rejected")?;
-            let sha = std::str::from_utf8(&out.stdout)?.trim().to_owned();
-            commit(&repo, &sha)?;
-            sha
-        }
-    } else if already {
+    let mut sha = if already {
         main.clone()
+    } else if run(&repo, &["merge-base", "--is-ancestor", &main, &submitted])?
+        .status
+        .success()
+    {
+        submitted.clone()
     } else {
         r.check = "git_file_conflict";
         require(
             run(
-                view,
-                &["merge", "--no-commit", "--no-ff", "--no-edit", submitted],
+                &view,
+                &[
+                    "merge",
+                    "--no-commit",
+                    "--no-ff",
+                    "--no-edit",
+                    "--no-overwrite-ignore",
+                    &main,
+                ],
             )?
             .status
             .success(),
             "Git conflict",
         )?;
-        let tree = git(view, &["write-tree"])?;
-        git(
-            view,
+        let tree = git(&view, &["write-tree"])?;
+        let metadata = git(
+            &view,
             &[
-                "commit-tree",
-                &tree,
-                "-p",
-                &main,
-                "-p",
-                submitted,
-                "-m",
-                "checked-publication: combine retained draft",
+                "log",
+                "-1",
+                "--format=%an%x00%ae%x00%(trailers:key=Co-authored-by)",
+                &submitted,
             ],
-        )?
+        )?;
+        let mut cmd = command(&view, &["commit-tree", &tree, "-p", &submitted, "-p", &main]);
+        crate::checked_publication_attribution::integration_commit(&mut cmd, &metadata)?;
+        let out = run_command(cmd)?;
+        require(out.status.success(), "integration commit rejected")?;
+        let sha = std::str::from_utf8(&out.stdout)?.trim().to_owned();
+        commit(&repo, &sha)?;
+        sha
     };
     r.candidate = Some(sha.clone());
     r.tree = Some(git(&repo, &["rev-parse", &format!("{sha}^{{tree}}")])?);
-    // The merge succeeded and the draft was clean at entry. Reset completes only
-    // that exact merge (never a conflicted one); fast-forward keeps its commit.
-    if in_draft {
-        // Persist both sides before moving HEAD: a crash before or after the Git
-        // operation must not orphan the preceding recorded preparation.
-        record(submitted, &sha)?;
-    }
-    if let Some(candidate) = &candidate {
-        candidate.revision(&sha)?;
-    }
-    if in_draft && already {
+    // Persist both sides before moving HEAD: a crash before or after the Git
+    // operation must not orphan the preceding recorded preparation.
+    record(&submitted, &sha)?;
+    if already {
         git(
-            view,
+            &view,
             &[
                 "merge",
                 "--ff-only",
@@ -977,18 +856,18 @@ fn execute(
                 &sha,
             ],
         )?;
-    } else if !in_draft || git(view, &["rev-parse", "HEAD"])? != sha {
+    } else if git(&view, &["rev-parse", "HEAD"])? != sha {
         // Reset only the exact successful native merge. Recheck mutable files
         // here, at the destructive boundary, not as acceptance of Git objects.
         require(
-            git(view, &["write-tree"])? == *r.tree.as_ref().ok_or("missing candidate tree")?,
+            git(&view, &["write-tree"])? == *r.tree.as_ref().ok_or("missing candidate tree")?,
             "merge index changed; retain the draft",
         )?;
-        native_index_guard(view)?;
-        let changes = run(view, &["diff-files", "--no-ext-diff", "--name-only", "-z", "--ignore-submodules=none"])?;
+        native_index_guard(&view)?;
+        let changes = run(&view, &["diff-files", "--no-ext-diff", "--name-only", "-z", "--ignore-submodules=none"])?;
         require(changes.status.success() && changes.stdout.is_empty(),
             "working files changed after merge; preserve the draft before retrying")?;
-        git(view, &["reset", "--hard", &sha])?;
+        git(&view, &["reset", "--hard", &sha])?;
     }
     // Main and the submitted commit were already checked above. Only a new
     // combination needs another authored-path inventory.
@@ -1003,18 +882,18 @@ fn execute(
     let final_view = if !patches.is_empty() {
         // Build from exact patches in a private index: never scoop up unrelated
         // staged edits or let a concurrent body write change the checked tree.
-        let blobs = apply_git_normalization(&mut reader, &candidate_view, view, &normalized, &patches)?;
+        let blobs = apply_git_normalization(&mut reader, &candidate_view, &view, &normalized, &patches)?;
         drop(normalized);
         drop(patches);
-        let old_tree = git(view, &["rev-parse", &format!("{sha}^{{tree}}")])?;
+        let old_tree = git(&view, &["rev-parse", &format!("{sha}^{{tree}}")])?;
         require(
-            git(view, &["write-tree"])? == old_tree,
+            git(&view, &["write-tree"])? == old_tree,
             "candidate index changed",
         )?;
         let temporary = crate::scratch::Directory::new()?;
         let index_path = temporary.path().join("index");
         let indexed = |args: &[&str]| -> Result<String> {
-            let mut cmd = command(view, args);
+            let mut cmd = command(&view, args);
             cmd.env("GIT_INDEX_FILE", &index_path);
             let out = run_command(cmd)?;
             require(out.status.success(), "normalization index unavailable")?;
@@ -1028,41 +907,36 @@ fn execute(
         }
         let tree = indexed(&["write-tree"])?;
         let metadata = git(
-            view,
+            &view,
             &[
                 "log",
                 "-1",
                 "--format=%an%x00%ae%x00%(trailers:key=Co-authored-by)",
-                submitted,
+                &submitted,
             ],
         )?;
-        let mut cmd = command(view, &["commit-tree", &tree, "-p", &sha]);
+        let mut cmd = command(&view, &["commit-tree", &tree, "-p", &sha]);
         crate::checked_publication_attribution::integration_commit(&mut cmd, &metadata)?;
         let out = run_command(cmd)?;
         require(out.status.success(), "normalization commit rejected")?;
         let next = std::str::from_utf8(&out.stdout)?.trim().to_owned();
         commit(&repo, &next)?;
         require(
-            git(view, &["write-tree"])? == old_tree,
+            git(&view, &["write-tree"])? == old_tree,
             "candidate index changed",
         )?;
         // The tree contains only exact patches over the immutable combination.
         // New working edits are not acceptance input; completed drafts are disposable.
         require(
-            git(view, &["rev-parse", "HEAD"])? == sha,
+            git(&view, &["rev-parse", "HEAD"])? == sha,
             "candidate HEAD changed",
         )?;
-        if in_draft {
-            record(&sha, &next)?;
-        }
-        if let Some(candidate) = &candidate {
-            candidate.revision(&next)?;
-        }
-        git(view, &["update-ref", "HEAD", &next, &sha])?;
+        record(&sha, &next)?;
+        git(&view, &["update-ref", "HEAD", &next, &sha])?;
         // Synchronize only our paths. Never replace the entire real index: a
         // concurrently staged unrelated edit must remain available for repair.
         for (id, blob) in &blobs {
-            git(view, &["update-index", "--add", "--cacheinfo", "100644", blob, &format!("nodes/{id}/node.md")])?;
+            git(&view, &["update-index", "--add", "--cacheinfo", "100644", blob, &format!("nodes/{id}/node.md")])?;
         }
         sha = next;
         r.candidate = Some(sha.clone());
@@ -1088,7 +962,7 @@ fn execute(
         gate::GitValidation::Standard
     };
     let checked = gate::validate_git(
-        policy, &mut reader, &before, &final_view, &q.explicit, validation,
+        policy, &mut reader, Some(&before), &final_view, &q.explicit, validation,
     );
     r.graph_checks.push(checked.graph.clone());
     r.version = checked.version.clone();
@@ -1104,103 +978,95 @@ fn execute(
     // validation and consent remain mandatory; findings become retained work.
     // Ordinary authored submissions (including guest-agent saves) remain gated.
     let replication = received || host_acceptance;
-    if draft.is_some() || host_acceptance || common.join("sifttext-hosted-checks").try_exists()? {
-        let records = common.join("sifttext-hosted-checks");
-        if !records.try_exists()? { fs::create_dir(&records)?; }
-        crate::real_dir(&records)?;
-        let path = records.join(format!("{}.json", final_view.tree));
-        // An initial host import has no baseline. Later acceptance recovery reads
-        // the ordinary Core record; it never schedules a backlog check.
-        if review_only || (draft.is_some() && !already) || (draft.is_none() && host_acceptance && !path.try_exists()?) {
-            r.check = "hosted_epistemic_unavailable";
-            let baseline = if draft.is_some() { Some(before.as_ref()) } else { None };
-            let mut result = if review_only {
-                crate::hosted_checks::review(&mut reader, baseline, &final_view, review.work_packet)
-            } else if replication {
-                // Replication carries accepted history. Keep any recorded
-                // findings without starting another paid authored review.
-                if path.try_exists()? {
-                    crate::hosted_checks::documentation_exempt_record(
-                        serde_json::from_slice(&crate::read_regular(&path)?)?)
-                } else {
-                    serde_json::json!({"status":"not_required","reason":"accepted_replication"})
-                }
+    let records = common.join("sifttext-hosted-checks");
+    if !records.try_exists()? { fs::create_dir(&records)?; }
+    crate::real_dir(&records)?;
+    let path = records.join(format!("{}.json", final_view.tree));
+    if review_only || !already {
+        r.check = "hosted_epistemic_unavailable";
+        let baseline = Some(before.as_ref());
+        let mut result = if review_only {
+            crate::hosted_checks::review(&mut reader, baseline, &final_view, review.work_packet)
+        } else if replication {
+            // Replication carries accepted history. Keep any recorded
+            // findings without starting another paid authored review.
+            if path.try_exists()? {
+                crate::hosted_checks::documentation_exempt_record(
+                    serde_json::from_slice(&crate::read_regular(&path)?)?)
             } else {
-                crate::hosted_checks::publication(&mut reader, baseline, &final_view, review, replication)
-            };
-            if replication { result["replication"] = serde_json::json!(true); }
-            if result["status"] == "unchecked" && path.try_exists()? {
-                // Incomplete or skipped checks cannot erase findings on this tree.
-                let previous = crate::hosted_checks::documentation_exempt_record(
-                    serde_json::from_slice(&crate::read_regular(&path)?)?);
-                // Findings from a broader private packet do not bind a newly
-                // restricted review. Preserve findings within the same scope.
-                let same_scope = result["excluded_nodes"].as_array().is_none_or(Vec::is_empty)
-                    || previous["included_nodes"] == result["included_nodes"];
-                if previous["status"] == "findings" && same_scope {
-                    if result["waived"] == true {
-                        result = previous;
-                    } else {
-                        result["prior_findings"] = serde_json::json!(true);
-                    }
-                } else if result["waived"] == true && previous["status"] == "unchecked"
-                    && previous["reason"] != "user_waived"
-                {
-                    result["waived_reason"] = previous["reason"].clone();
-                    if let Some(request) = previous["results"][0]["response"].get("request_id") {
-                        result["waived_request_id"] = request.clone();
-                    }
-                }
+                serde_json::json!({"status":"not_required","reason":"accepted_replication"})
             }
-            if review.accept_despite_findings && result["status"] == "findings" {
-                result["accepted_despite_findings"] = serde_json::json!(true);
-            }
-            let blocked = result["status"] == "unchecked" && result["waived"] != true
-                && !replication && !review_only;
-            if blocked { result["blocked"] = serde_json::json!(true); }
-            if result["prior_findings"] != true {
-                let mut file = tempfile::NamedTempFile::new_in(&records)?;
-                serde_json::to_writer(&mut file, &crate::hosted_checks::publication_record(&result))?;
-                file.as_file().sync_all()?;
-                file.persist(&path)?;
-                fs::File::open(&records)?.sync_all()?;
-            }
-            r.semantic_check = match result["status"].as_str() {
-                Some("passed") => "passed",
-                Some("findings") => "findings",
-                Some("not_required") => "not_required",
-                Some("exempt") => "exempt",
-                _ => "unchecked",
-            };
-            r.hosted_check = Some(result);
-            if r.semantic_check == "findings" && !replication && !review.accept_despite_findings {
-                r.check = "hosted_epistemic_findings";
-                return Err("hosted epistemic findings; draft preserved. To waive only this refusal, submit with --accept-despite-findings. Agents must never pass it without the user's explicit OK.".into());
-            }
-            if blocked {
-                return Err("epistemic review could not complete; draft preserved".into());
-            }
-        } else if path.try_exists()? {
-            let mut result = crate::hosted_checks::documentation_exempt_record(
+        } else {
+            crate::hosted_checks::publication(&mut reader, baseline, &final_view, review, replication)
+        };
+        if replication { result["replication"] = serde_json::json!(true); }
+        if result["status"] == "unchecked" && path.try_exists()? {
+            // Incomplete or skipped checks cannot erase findings on this tree.
+            let previous = crate::hosted_checks::documentation_exempt_record(
                 serde_json::from_slice(&crate::read_regular(&path)?)?);
-            if replication { result["replication"] = serde_json::json!(true); }
-            if review.accept_despite_findings && result["status"] == "findings" {
-                result["accepted_despite_findings"] = serde_json::json!(true);
-            }
-            // Historical diagnostics only: never use this file to authorize a new candidate.
-            r.semantic_check = match result["status"].as_str() {
-                Some("passed") => "passed",
-                Some("not_required") => "not_required",
-                Some("exempt") => "exempt",
-                Some("findings") => "findings",
-                _ => "unchecked",
-            };
-            r.hosted_check = Some(result);
-            if r.semantic_check == "findings" && !replication && !already && !review.accept_despite_findings {
-                r.check = "hosted_epistemic_findings";
-                return Err("hosted epistemic findings; draft preserved. To waive only this refusal, submit with --accept-despite-findings. Agents must never pass it without the user's explicit OK.".into());
+            // Findings from a broader private packet do not bind a newly
+            // restricted review. Preserve findings within the same scope.
+            let same_scope = result["excluded_nodes"].as_array().is_none_or(Vec::is_empty)
+                || previous["included_nodes"] == result["included_nodes"];
+            if previous["status"] == "findings" && same_scope {
+                if result["waived"] == true {
+                    result = previous;
+                } else {
+                    result["prior_findings"] = serde_json::json!(true);
+                }
+            } else if result["waived"] == true && previous["status"] == "unchecked"
+                && previous["reason"] != "user_waived"
+            {
+                result["waived_reason"] = previous["reason"].clone();
+                if let Some(request) = previous["results"][0]["response"].get("request_id") {
+                    result["waived_request_id"] = request.clone();
+                }
             }
         }
+        if review.accept_despite_findings && result["status"] == "findings" {
+            result["accepted_despite_findings"] = serde_json::json!(true);
+        }
+        let blocked = result["status"] == "unchecked" && result["waived"] != true
+            && !replication && !review_only;
+        if blocked { result["blocked"] = serde_json::json!(true); }
+        if result["prior_findings"] != true {
+            let mut file = tempfile::NamedTempFile::new_in(&records)?;
+            serde_json::to_writer(&mut file, &crate::hosted_checks::publication_record(&result))?;
+            file.as_file().sync_all()?;
+            file.persist(&path)?;
+            fs::File::open(&records)?.sync_all()?;
+        }
+        r.semantic_check = match result["status"].as_str() {
+            Some("passed") => "passed",
+            Some("findings") => "findings",
+            Some("not_required") => "not_required",
+            Some("exempt") => "exempt",
+            _ => "unchecked",
+        };
+        r.hosted_check = Some(result);
+        if r.semantic_check == "findings" && !replication && !review.accept_despite_findings {
+            r.check = "hosted_epistemic_findings";
+            return Err("hosted epistemic findings; draft preserved. To waive only this refusal, submit with --accept-despite-findings. Agents must never pass it without the user's explicit OK.".into());
+        }
+        if blocked {
+            return Err("epistemic review could not complete; draft preserved".into());
+        }
+    } else if path.try_exists()? {
+        let mut result = crate::hosted_checks::documentation_exempt_record(
+            serde_json::from_slice(&crate::read_regular(&path)?)?);
+        if replication { result["replication"] = serde_json::json!(true); }
+        if review.accept_despite_findings && result["status"] == "findings" {
+            result["accepted_despite_findings"] = serde_json::json!(true);
+        }
+        // Historical diagnostics only: never use this file to authorize a new candidate.
+        r.semantic_check = match result["status"].as_str() {
+            Some("passed") => "passed",
+            Some("not_required") => "not_required",
+            Some("exempt") => "exempt",
+            Some("findings") => "findings",
+            _ => "unchecked",
+        };
+        r.hosted_check = Some(result);
     }
     if review_only {
         // The hosted POST authenticates every verdict. A retained local record
@@ -1220,34 +1086,16 @@ fn execute(
     drop(owned_reader);
     crate::token_count::release();
     crate::release_unused_memory();
-    r.check = "derived_view_unavailable";
-    // Full checked refresh remains independent of graph preservation. Only
-    // verified assembled records/search bodies cross views, not acceptance proofs;
-    // Git never merges SQLite or generated files.
-    if draft.is_none() {
-        // The explicit accepted-view operation still exposes a ready standalone
-        // view. Git omits empty directories; this bounded legacy adapter is not
-        // used by normal publication or immutable acceptance.
-        for name in ["nodes", "trees", ".sifttext"] {
-            let path = view.join(name);
-            if !path.try_exists()? { fs::create_dir(&path)?; }
-            crate::real_dir(&path)?;
-        }
-        let prepared = index::prepare(policy, view, None)?;
-        require(prepared["version"].as_str() == r.version.as_deref(), "derived candidate mismatch")?;
-    }
     r.check = "source_or_ref_changed";
-    if let Some(draft) = &draft {
-        require(
-            git(draft, &["rev-parse", "HEAD"])? == if in_draft { &sha } else { submitted },
-            "draft HEAD changed; retain the draft",
-        )?;
-        require(
-            git(draft, &["symbolic-ref", "--quiet", "HEAD"])?
-                == *r.draft_branch.as_ref().ok_or("missing draft identity")?,
-            "draft branch changed",
-        )?;
-    }
+    require(
+        git(&view, &["rev-parse", "HEAD"])? == sha,
+        "draft HEAD changed; retain the draft",
+    )?;
+    require(
+        git(&view, &["symbolic-ref", "--quiet", "HEAD"])?
+            == *r.draft_branch.as_ref().ok_or("missing draft identity")?,
+        "draft branch changed",
+    )?;
     require(
         accepted(&repo, &q.accepted_ref)? == main,
         "accepted ref changed",
@@ -1256,27 +1104,20 @@ fn execute(
     protect_artifact_owners(&repo, &sha)?;
     // Git's conditional update is the serialization point; never retry a lost race.
     r.check = "conditional_ref_race";
-    if !in_draft || sha != main {
+    if sha != main {
         git(
             &repo,
             &["update-ref", "--no-deref", &q.accepted_ref, &sha, &main],
         )?;
     }
-    r.published = !in_draft || sha != main;
+    r.published = sha != main;
     r.status = "unavailable";
     r.check = "published_view_requires_recovery";
     require(
         accepted(&repo, &q.accepted_ref)? == sha,
         "accepted advanced again",
     )?;
-    // Acceptance is over immutable Git input, not post-publication cleanliness.
-    // Editing drafts are disposable; retained observer views are checked once
-    // by WorkingView::retain below.
-    r.view = Some(if in_draft {
-        view.clone()
-    } else {
-        candidate.ok_or("missing candidate")?.retain(&sha)?
-    });
+    r.view = Some(view);
     if let (Some(memo), Some(tree), Some(version)) = (ceiling, &r.tree, &r.version) {
         // A lost memo is a full check on the next receive. A published result
         // must remain recoverable even if the optional local write fails.

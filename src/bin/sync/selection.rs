@@ -71,11 +71,9 @@ impl Snapshot {
             let p: Vec<_> = path.split('/').collect();
             let valid = match p.as_slice() {
                 [".gitignore"] | ["nodes", ".keep"] | ["trees", ".keep"] => parts[0] == "100644",
-                [
-                    "nodes",
-                    id,
-                    "node.md" | "children.order" | "session-sources.json",
-                ] => uuid(id) && parts[0] == "100644",
+                ["nodes", id, "node.md" | "session-sources.json"] => {
+                    uuid(id) && parts[0] == "100644"
+                }
                 ["nodes", id, "children", ".keep"] => uuid(id) && parts[0] == "100644",
                 ["nodes", id, "children", child] => uuid(id) && uuid(child) && parts[0] == "120000",
                 ["trees", id] => uuid(id) && parts[0] == "120000",
@@ -237,9 +235,8 @@ impl Snapshot {
         children: &BTreeMap<String, Vec<String>>,
         parents: &BTreeMap<String, String>,
     ) -> Result<()> {
-        self.files.retain(|p, _| {
-            !(p.starts_with("trees/") || p.ends_with("/children.order") || p.contains("/children/"))
-        });
+        self.files
+            .retain(|p, _| !(p.starts_with("trees/") || p.contains("/children/")));
         self.put("nodes/.keep".into(), "100644", Vec::new());
         self.put("trees/.keep".into(), "100644", Vec::new());
         for id in nodes {
@@ -386,7 +383,6 @@ pub(super) fn repository(store: &Store) -> Result<Store> {
     {
         return Err("unsafe publication repository".into());
     }
-    sifttext_file_graph::scratch::retire_legacy_facts(&home);
     Ok(Store {
         home,
         root: store.root.clone(),

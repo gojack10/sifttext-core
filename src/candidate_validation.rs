@@ -1,17 +1,15 @@
 //! Read-only deterministic publication check for cooperative local dogfood.
 //! This is not a Git publisher, semantic judge, or unmanaged-writer boundary.
 use crate::{
-    Entry, Policy, Result, Store,
-    coherent_capture::{Capture, authored_path},
-    require,
+    Policy, Result, require,
     status::{self, State, Status},
 };
 use serde::Serialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -20,11 +18,6 @@ pub const STATUS_RULE: &str = "ca9d414a-a0be-4024-8aad-da1af63cbf77";
 pub const CEILING_RULE: &str = "302b4549-ef27-4ab7-a9a7-7f240ffe058e";
 pub const CANDIDATE_RULE: &str = "e8234ea5-3467-4f2b-8ca2-2bcc5cc80d11";
 pub const CEILING: usize = 5000;
-
-#[derive(Debug)]
-pub struct Request {
-    pub store: PathBuf,
-}
 
 #[derive(Debug, Serialize)]
 pub struct Row {
@@ -412,38 +405,6 @@ pub(crate) fn customer_report(value: &mut serde_json::Value) {
     }
 }
 
-/// Same length-delimited logical inventory/version boundary as the native index.
-/// Derived caches, metadata sidecars, outlines and unrelated repository files are excluded.
-pub fn version(store: &Store) -> Result<String> {
-    use crate::source_version::{self, Part};
-    let mut digest = source_version::start();
-    for (path, entry) in store.inventory.iter().filter(|(p, _)| authored_path(p)) {
-        match entry {
-            Entry::Dir => {
-                source_version::add(&mut digest, path, Part::Directory)?;
-                // Match the index's logical inventory without changing the
-                // physical capture used to detect concurrent filesystem edits.
-                if path.parent() == Some(Path::new("nodes")) {
-                    let children = path.join("children");
-                    if !store.inventory.contains_key(&children) {
-                        source_version::add(&mut digest, &children, Part::Directory)?;
-                    }
-                }
-            }
-            Entry::File(_) | Entry::FileRef { .. } => {
-                let (len, hash) = entry.file_identity().ok_or("missing file identity")?;
-                source_version::add(&mut digest, path, Part::File { len, hash: &hash })?;
-            }
-            Entry::Link(target) => {
-                let bytes = target.to_str().ok_or("non-UTF-8 link target")?.as_bytes();
-                let hash = Sha256::digest(bytes).into();
-                source_version::add(&mut digest, path,
-                    Part::Link { len: bytes.len() as u64, hash: &hash })?;
-            }
-        }
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
 pub(crate) fn intrinsic_fields(fields: &BTreeMap<&str, &str>) -> u8 {
     u8::from(fields.contains_key("ruled_out"))
         | (u8::from(fields.contains_key("content")) << 1)
@@ -475,97 +436,6 @@ fn intrinsic_node_rows(report: &mut Report, id: &str, field_errors: u8,
     }
 }
 
-fn state(capture: &Capture, id: &str) -> Result<State> {
-    let fields = &capture.metadata[id];
-    let status = serde_json::from_str(fields.get("status").ok_or("missing status")?)?;
-    let mut reasons = BTreeMap::new();
-    for key in ["blocker", "deferred_reason", "discard_reason"] {
-        if let Some(v) = fields.get(key) {
-            reasons.insert(key.to_owned(), serde_json::from_str(v)?);
-        }
-    }
-    Ok(State { status, reasons })
-}
-
-/// Opaque, invocation-local successful validation. Neither public Reports nor
-/// caller-supplied captures/versions can manufacture this capability.
-pub(crate) struct ValidatedCapture {
-    capture: Capture,
-}
-impl ValidatedCapture {
-    /// Consume checked immutable bytes for copying, not a live-source proof.
-    /// The recipient must validate the materialized destination independently.
-    pub(crate) fn into_snapshot(self) -> Result<Store> {
-        self.capture.unchanged_all()?;
-        let full = Store::read(&self.capture.store.path)?;
-        require(full.inventory == self.capture.store.inventory, "snapshot source changed")?;
-        self.capture.unchanged_all()?;
-        Ok(full)
-    }
-}
-
-/// Recheck the complete candidate, optionally against an immutable before view
-/// and a prior logical version. Never normalize/mutate authored bytes or caches.
-pub fn validate(policy: &Policy, request: &Request) -> Report {
-    validate_with_capture(policy, request).0
-}
-
-/// Retain only the exact capture that passed every ordinary candidate check and
-/// final barrier. A rejected or stale observation never carries authority.
-pub(crate) fn validate_with_capture(
-    policy: &Policy,
-    request: &Request,
-) -> (Report, Option<ValidatedCapture>) {
-    let mut report = Report {
-        status: "current",
-        version: None,
-        before_version: None,
-        nodes: 0,
-        rows: vec![],
-        failure: None,
-        problem: None,
-        graph: GraphCheck {
-            mode: "full_law",
-            reason: "complete structural law (same-input cache eligible)",
-            base_version: None,
-            candidate_version: None,
-        },
-    };
-    let capture = match check(policy, request, &mut report) {
-        Ok(capture) => capture,
-        Err(error) => {
-            if report.failure.is_none() {
-                report.failure = Some(Failure {
-                    stage: "candidate",
-                    kind: "unknown",
-                });
-            }
-            if let Some(issue) = error.downcast_ref::<StructuralIssue>() {
-                report.structural(issue.source.as_deref(), issue.target.as_deref(), issue.law);
-                report.problem = Some(issue.problem());
-                return (report, None);
-            }
-            // An unlocated failure (including helper timeout) does not establish
-            // that any individual node is invalid. Keep one candidate-wide row.
-            report.problem = error
-                .downcast_ref::<crate::source_error::SourceError>()
-                .cloned();
-            let check = report
-                .problem
-                .as_ref()
-                .map_or("validation_unavailable", |p| p.kind);
-            report.reject(None, check, CANDIDATE_RULE, None);
-            None
-        }
-    };
-    if report.status != "current" && report.failure.is_none() {
-        report.failure = Some(Failure {
-            stage: "candidate",
-            kind: "invalid_candidate",
-        });
-    }
-    (report, capture)
-}
 // Explanations of an already rejected graph, never an acceptance path. Keep the
 // full checked Spec.valid call above these diagnostics; unknown failures stay generic.
 fn graph_diagnostics<'a>(
@@ -633,141 +503,46 @@ fn graph_diagnostics<'a>(
     }
 }
 
-fn check(
-    policy: &Policy,
-    request: &Request,
-    report: &mut Report,
-) -> Result<Option<ValidatedCapture>> {
-    // Pin before the native law, but do not preempt its existing
-    // failure stage or candidate capture/version observations with a new guard.
-    // An initial identity-read error can never mint a successful capability.
-    let policy_identity = policy.validation_identity();
-    let candidate = report.observe(
-        "candidate_capture",
-        Capture::read_for_validation(&request.store),
-    )?;
-    let store = &candidate.store;
-    report.nodes = store.nodes.len();
-    report.version = Some(report.observe("candidate_version", version(store))?);
-    report.graph.candidate_version = report.version.clone();
-    // Compact captures always use the full law on its proved normalized input
-    // (or the same-input shape cache), before retaining the baseline capture.
-    // Structural errors carry only UUIDs/rule locators, never raw parser paths or prose.
-    if !report.observe("graph_policy", policy.graph_valid(store))? {
-        graph_diagnostics(store.nodes.iter().map(|(id, node)|
-            (id.as_str(), node.see_also.iter().map(|r| r.target.as_str()).collect())),
-            &store.children, &store.roots, report);
-        if report.rows.is_empty() {
-            report.reject(None, "graph_invalid", CANDIDATE_RULE, None);
-        }
-        return Ok(None);
-    }
-    let mut states = BTreeMap::new();
-    let mut transitions = BTreeMap::new();
-    for (id, node) in &store.nodes {
-        // Run after graph-policy exits: tokenizer and Bend working sets do not overlap.
-        let path = std::path::PathBuf::from(format!("nodes/{id}/node.md"));
-        let bytes = crate::source_error::context(
-            store.inventory.get(&path).ok_or("missing captured source")?.bytes(), &path, None)?;
-        let parsed = crate::source_error::context(
-            (|| crate::markdown(std::str::from_utf8(&bytes)?))(), &path, None)?;
-        let tokens = crate::token_count::ordinary(&parsed.authored.content);
-        if bytes.len() > crate::LIMIT {
-            report.reject(Some(id), "file_over_limit", CEILING_RULE, None);
-        }
-        let fields = &candidate.metadata[id];
-        let requested = state(&candidate, id);
-        intrinsic_node_rows(report, id, intrinsic_fields(&fields.iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())).collect()),
-            node.see_also.iter().map(|reference| &reference.target), requested.as_ref().ok(),
-            !parsed.authored.content.trim().is_empty(), Some(tokens));
-        let requested = match requested {
-            Ok(s) => s,
-            Err(_) => {
-                report.reject(Some(id), "status_or_reason_type", STATUS_RULE, None);
-                continue;
-            }
-        };
-        if crate::native_kb::documentation(id) {
-            transitions.insert(id.clone(), requested.clone());
-            states.insert(id.clone(), requested);
-            continue;
-        }
-        let transitioned = match status::transition(None, &requested, false, false) {
-            Ok(transitioned) => transitioned,
-            Err(_) => {
-                report.reject(Some(id), "status_transition_or_reason", STATUS_RULE, None);
-                requested.clone()
-            }
-        };
-        transitions.insert(id.clone(), transitioned);
-        states.insert(id.clone(), requested);
-    }
-    if transitions.len() == store.nodes.len() {
-        let explicit = BTreeSet::new();
-        if status::child_gate(&mut transitions, &store.children, &explicit).is_err() {
-            for (id, state) in &states {
-                if !crate::native_kb::documentation(id) && state.status == Status::Resolved
-                    && store.children[id].iter().any(|c| status::blocks(c, &states[c]))
-                {
-                    report.reject(
-                        Some(id),
-                        "active_child_blocks_resolution",
-                        STATUS_RULE,
-                        None,
-                    );
-                }
-            }
-        } else {
-            for (id, requested) in &states {
-                if transitions[id] != *requested {
-                    let check = if transitions[id].status == Status::InProgress
-                        && requested.status == Status::Resolved
-                    {
-                        "parent_requires_reopening"
-                    } else {
-                        "status_transition_or_reason"
-                    };
-                    report.reject(Some(id), check, STATUS_RULE, None);
-                }
-            }
-        }
-    }
-    drop(states);
-    drop(transitions);
-    report.observe("policy_identity", policy_identity)?;
-    if let Err(error) = candidate.unchanged_all() {
-        report.reject(None, "source_changed_before_accept", CANDIDATE_RULE, None);
-        report.status = "stale";
-        report.failure = Some(Failure {
-            stage: "source_recheck",
-            kind: failure_kind("source_recheck", error.as_ref()),
-        });
-    }
-    Ok((report.status == "current").then_some(ValidatedCapture {
-        capture: candidate,
-    }))
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum GitValidation {
     Standard,
     ReceivedFastForward { reuse_ceiling: bool },
 }
 
+/// Validate one standalone Git commit (such as initialization or an official KB import).
+pub(crate) fn validate_git_commit(
+    policy: &Policy,
+    repo: &Path,
+    revision: &str,
+) -> Result<(Report, Arc<crate::git_snapshot::GitView>)> {
+    crate::checked_publication::authored_tree(repo, revision)?;
+    let mut reader = crate::git_snapshot::GitReader::new(policy, repo)?;
+    let view = reader.view(revision)?;
+    let explicit = BTreeSet::new();
+    let report = validate_git(
+        policy,
+        &mut reader,
+        None,
+        &view,
+        &explicit,
+        GitValidation::Standard,
+    );
+    Ok((report, view))
+}
+
 /// Exact immutable Git inputs: no mutable filesystem capture or source sweep.
 pub(crate) fn validate_git(
     policy: &Policy, reader: &mut crate::git_snapshot::GitReader,
-    before: &crate::git_snapshot::GitView, candidate: &crate::git_snapshot::GitView,
+    before: Option<&crate::git_snapshot::GitView>, candidate: &crate::git_snapshot::GitView,
     explicit: &BTreeSet<String>, validation: GitValidation,
 ) -> Report {
     let mut report = Report {
         status: "current", version: Some(candidate.version.clone()),
-        before_version: Some(before.version.clone()), nodes: candidate.nodes.len(),
+        before_version: before.map(|view| view.version.clone()), nodes: candidate.nodes.len(),
         rows: vec![], failure: None, problem: None,
         graph: GraphCheck { mode: "full_law",
             reason: "complete structural law on immutable Git shape (same-input cache eligible)",
-            base_version: Some(before.version.clone()), candidate_version: Some(candidate.version.clone()) },
+            base_version: before.map(|view| view.version.clone()), candidate_version: Some(candidate.version.clone()) },
     };
     if let Err(error) = check_git(policy, reader, before, candidate, explicit, validation, &mut report) {
         if let Some(issue) = error.downcast_ref::<StructuralIssue>() {
@@ -790,7 +565,7 @@ pub(crate) fn validate_git(
 
 fn check_git(
     policy: &Policy, reader: &mut crate::git_snapshot::GitReader,
-    before: &crate::git_snapshot::GitView, candidate: &crate::git_snapshot::GitView,
+    before: Option<&crate::git_snapshot::GitView>, candidate: &crate::git_snapshot::GitView,
     explicit: &BTreeSet<String>, validation: GitValidation, report: &mut Report,
 ) -> Result<()> {
     let identity = report.observe("policy_identity", policy.validation_identity())?;
@@ -799,7 +574,7 @@ fn check_git(
     reader.suspend_objects();
     // The indexed full law avoids the frontier law's collection-wide
     // reference scans during catch-up. Authored submissions keep their delta path.
-    let graph_base = matches!(validation, GitValidation::Standard).then_some(before);
+    let graph_base = if matches!(validation, GitValidation::Standard) { before } else { None };
     let graph = report.observe("graph_policy", policy.graph_valid_git(
         graph_base, candidate, &reader.repo,
     ))?;
@@ -824,7 +599,7 @@ fn check_git(
         // Both Git views verified the note path and regular-file mode. Blob
         // equality preserves the parsed body and byte length.
         let tokens = if reuse_ceiling
-            && before.nodes.get(id).is_some_and(|prior| prior.blob == facts.blob)
+            && before.is_some_and(|before| before.nodes.get(id).is_some_and(|prior| prior.blob == facts.blob))
         {
             inherited += 1;
             None
@@ -854,12 +629,18 @@ fn check_git(
     reader.suspend_objects();
     crate::token_count::release();
     crate::release_unused_memory();
-    let old: BTreeMap<_, _> = before.nodes.iter().map(|(id, node)| (id.clone(), node.state.clone())).collect();
+    let empty_children = BTreeMap::new();
+    let old: BTreeMap<_, _> = before.map_or_else(BTreeMap::new, |before| {
+        before.nodes.iter().map(|(id, node)| (id.clone(), node.state.clone())).collect()
+    });
+    let before_children = before.map_or(&empty_children, |before| &before.children);
     let requested: BTreeMap<_, _> = candidate.nodes.iter().map(|(id, node)| (id.clone(), node.state.clone())).collect();
-    let edited: BTreeSet<_> = candidate.nodes.iter().filter(|(id, node)|
-        before.nodes.get(*id).is_some_and(|prior| prior.text_hash != node.text_hash))
-        .map(|(id, _)| id.clone()).collect();
-    let normalized = status::normalized_states(&old, &requested, &before.children,
+    let edited: BTreeSet<_> = before.map_or_else(BTreeSet::new, |before| {
+        candidate.nodes.iter().filter(|(id, node)|
+            before.nodes.get(*id).is_some_and(|prior| prior.text_hash != node.text_hash))
+            .map(|(id, _)| id.clone()).collect()
+    });
+    let normalized = status::normalized_states(&old, &requested, before_children,
         &candidate.children, &edited, explicit);
     match normalized {
         Ok(expected) => {
@@ -877,7 +658,8 @@ fn check_git(
             let start = report.rows.len();
             for (id, state) in &requested {
                 if crate::native_kb::documentation(id) { continue }
-                let changed = edited.contains(id) || before.children.get(id) != candidate.children.get(id);
+                let changed = old.contains_key(id)
+                    && (edited.contains(id) || before_children.get(id) != candidate.children.get(id));
                 if status::transition(old.get(id), state, changed, explicit.contains(id)).is_err() {
                     report.reject(Some(id), "status_transition_or_reason", STATUS_RULE, None);
                 }

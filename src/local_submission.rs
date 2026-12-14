@@ -82,10 +82,10 @@ pub(crate) fn expire_draft(draft: &Path, now: std::time::SystemTime) -> Result<(
     crate::real_dir(draft)?;
     let common = PathBuf::from(reader_git(draft,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
-    expire_registered_draft(&common, draft, now, false)
+    expire_registered_draft(&common, draft, now)
 }
 
-fn expire_registered_draft(common: &Path, draft: &Path, now: std::time::SystemTime, legacy: bool) -> Result<()> {
+fn expire_registered_draft(common: &Path, draft: &Path, now: std::time::SystemTime) -> Result<()> {
     let lifecycle = lifecycle_lock(draft, false)?;
     let root = save_root(common)?;
     let key = draft_key(draft)?;
@@ -114,18 +114,9 @@ fn expire_registered_draft(common: &Path, draft: &Path, now: std::time::SystemTi
         {
             return Ok(());
         }
-        let inactive = if legacy {
-            let reflog = admin.join("logs/HEAD");
-            let index = admin.join("index");
-            crate::scratch::inactive(&admin.join("HEAD"), now)?
-                && (!reflog.try_exists()? || crate::scratch::inactive(&reflog, now)?)
-                && (!index.try_exists()? || crate::scratch::inactive(&index, now)?
-                    || reader_git(draft, &["diff", "--cached", "--name-only"])?.is_empty())
-                && crate::scratch::inactive_legacy_draft(draft, draft, now)?
-        } else {
-            crate::scratch::inactive(&admin, now)? && crate::scratch::inactive(draft, now)?
-        };
-        if !inactive { return Ok(()); }
+        if !(crate::scratch::inactive(&admin, now)? && crate::scratch::inactive(draft, now)?) {
+            return Ok(());
+        }
         let nodes = draft.join("nodes");
         if nodes.try_exists()? {
             crate::real_dir(&nodes)?;
@@ -156,10 +147,8 @@ fn expire_registered_draft(common: &Path, draft: &Path, now: std::time::SystemTi
     Ok(())
 }
 
-/// Older versions allocated drafts beside the knowledge home. Reuse the same
-/// expiry path for owned registrations in that location and missing temp drafts.
+/// Expire inactive or prunable Core-owned temp draft registrations for this repository.
 pub(crate) fn expire_repository_drafts(common: &Path, now: std::time::SystemTime) -> Result<()> {
-    let legacy = common.parent().and_then(Path::parent);
     let temp = crate::scratch::drafts()?;
     let listing = reader_git(common, &["worktree", "list", "--porcelain", "-z"])?;
     for record in listing.split("\0\0") {
@@ -167,41 +156,11 @@ pub(crate) fn expire_repository_drafts(common: &Path, now: std::time::SystemTime
         let draft = Path::new(draft);
         let Some(id) = draft.file_name().and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("sifttext-worktree-")).filter(|id| crate::uuid(id)) else { continue };
-        let is_legacy = draft.parent() == legacy;
-        if (is_legacy || draft.parent() == Some(temp.as_path()))
+        if draft.parent() == Some(temp.as_path())
             && record.split('\0').any(|field| field == format!("branch refs/heads/sifttext/{id}"))
-            && let Err(error) = expire_registered_draft(common, draft, now, is_legacy)
+            && let Err(error) = expire_registered_draft(common, draft, now)
         {
             eprintln!("Inactive draft retained at {}: {error}", draft.display());
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn compact_completed_journals(common: &Path) -> Result<()> {
-    let root = common.join("sifttext-saves");
-    if !root.try_exists()? { return Ok(()); }
-    crate::real_dir(&root)?;
-    let home = common.parent().ok_or("missing knowledge home")?;
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
-        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !entry.file_type()?.is_file()
-        {
-            continue;
-        }
-        let Ok(_lease) = lock(&root.join(format!("{key}.lock")), false) else { continue };
-        let path = entry.path();
-        let Ok(bytes) = crate::read_regular(&path) else { continue };
-        let Ok(mut pending) = serde_json::from_slice::<Pending>(&bytes) else { continue };
-        if pending.completed_head.is_some() && pending.home == home
-            && draft_key(&pending.draft).is_ok_and(|id| id == key)
-            && pending.prepared_heads.is_some()
-        {
-            pending.prepared_heads = None;
-            persist(&path, &pending)?;
         }
     }
     Ok(())
@@ -585,21 +544,62 @@ fn submit_with_status(
     require(!missing || pending.completed_head.is_some(),
         "missing uncompleted draft; retain journal")?;
     // Removal may have stopped after unlinking .git but before removing the
-    // directory. Completed custody recovers acceptance without reading that
-    // partially deleted draft as a new publication input.
+    // directory. Completed custody recovers directly from accepted Git history
+    // without reading that partially deleted draft as a new publication input.
     let recovering_cleanup = pending.completed_head.is_some();
-    let receipt = if recovering_cleanup {
-        checked_publication::submit(
-            policy,
-            &checked_publication::Request {
-                repo: home.clone(),
-                accepted_ref: request.accepted_ref.clone(),
-                draft: None,
-                commit: None,
-                base: None,
-                explicit: BTreeSet::new(),
-            },
-        )
+    let (mut base_receipt, target, mut version) = if recovering_cleanup {
+        let target = checked_publication::accepted(home, &request.accepted_ref)?;
+        let cleaned_head = pending
+            .completed_head
+            .as_deref()
+            .ok_or("missing cleanup identity")?;
+        checked_publication::commit(home, cleaned_head)?;
+        reader_git(
+            home,
+            &["merge-base", "--is-ancestor", &pending.commit, cleaned_head],
+        )?;
+        reader_git(home, &["merge-base", "--is-ancestor", cleaned_head, &target])?;
+        let tree = reader_git(
+            home,
+            &["rev-parse", "--verify", &format!("{target}^{{tree}}")],
+        )?;
+        let hosted_path = home
+            .join(".git")
+            .join("sifttext-hosted-checks")
+            .join(format!("{tree}.json"));
+        let (semantic_check, hosted_check) = if hosted_path.try_exists()? {
+            let result = crate::hosted_checks::documentation_exempt_record(
+                serde_json::from_slice(&crate::read_regular(&hosted_path)?)?,
+            );
+            let status = match result["status"].as_str() {
+                Some("passed") => "passed",
+                Some("not_required") => "not_required",
+                Some("exempt") => "exempt",
+                Some("findings") => "findings",
+                _ => "unchecked",
+            };
+            (status, Some(result))
+        } else {
+            ("deferred", None)
+        };
+        let mut value = json!({
+            "status": "current",
+            "check": "accepted_revision_recovered",
+            "accepted_before": target,
+            "candidate": target,
+            "tree": tree,
+            "draft_commit": request.commit,
+            "draft_base": request.base,
+            "draft_branch": pending.branch,
+            "published": false,
+            "version": Value::Null,
+            "view": Value::Null,
+            "semantic_check": semantic_check,
+        });
+        if let Some(check) = hosted_check {
+            value["hosted_check"] = check;
+        }
+        (value, target, None)
     } else {
         let previous_heads = pending.prepared_heads.clone();
         let record = |from: &str, to: &str| {
@@ -681,21 +681,17 @@ fn submit_with_status(
             }
             return Ok(output);
         }
-        receipt
+        let target = receipt
+            .candidate
+            .clone()
+            .ok_or("missing checked candidate")?;
+        let version = receipt
+            .version
+            .clone()
+            .ok_or("missing checked version")?;
+        (serde_json::to_value(&receipt)?, target, Some(version))
     };
     drop(received_reader);
-    require(
-        receipt.status == "current",
-        "checked save recovery unavailable; retain journal",
-    )?;
-    let target = receipt
-        .candidate
-        .as_deref()
-        .ok_or("missing checked candidate")?;
-    let version = receipt
-        .version
-        .as_deref()
-        .ok_or("missing checked version")?;
     let mut finishing_stage = "reader_state";
     let mut finish = || -> Result<Value> {
         let advanced = {
@@ -703,17 +699,29 @@ fn submit_with_status(
             let _home_custody = checked_publication::Custody::new(&[&home_lock])?;
             let before = reader_state(home)?;
             finishing_stage = "reader_advance";
-            let advanced = advance_checked(policy, home, &before, target, Some(version), Some(draft))?;
+            advance_checked(
+                policy,
+                home,
+                &before,
+                &target,
+                version.as_deref(),
+                if recovering_cleanup { None } else { Some(draft) },
+            )?
             // advance_checked already verifies HEAD, accepted ref and the
             // refreshed source version while this home custody is held.
-            advanced
         };
+        if version.is_none()
+            && let Some(refreshed) = advanced["version"].as_str()
+        {
+            version = Some(refreshed.to_owned());
+            base_receipt["version"] = json!(refreshed);
+        }
         // Home custody has already popped. Release publication custody then its
         // file before recursive cleanup; the draft lease still protects removal.
         drop(publication.take());
         finishing_stage = "draft_cleanup";
         if !recovering_cleanup {
-            pending.completed_head = Some(target.to_owned());
+            pending.completed_head = Some(target.clone());
             pending.prepared_heads = None;
             // Persist acceptance custody before deleting anything. A retry
             // finishes this exact draft even if .git or the root is already gone.
@@ -727,7 +735,7 @@ fn submit_with_status(
             home,
             &["merge-base", "--is-ancestor", &pending.commit, cleaned_head],
         )?;
-        reader_git(home, &["merge-base", "--is-ancestor", cleaned_head, target])?;
+        reader_git(home, &["merge-base", "--is-ancestor", cleaned_head, &target])?;
         remove_completed_draft(home, draft, &pending.branch, cleaned_head)?;
         let refs = reader_git(
             home,
@@ -760,17 +768,10 @@ fn submit_with_status(
                 ],
             )?;
         }
-        if recovering_cleanup {
-            let identity = fs::symlink_metadata(receipt.view.as_ref().ok_or("missing recovery view")?)?;
-            checked_publication::remove_owned_view(home, &receipt, &identity)?;
-        }
         // Keep exact retry arguments and the publication delta for updater
         // recovery. The working journal's intermediate inputs are retired.
         super::maintain_git(home);
-        let mut output = serde_json::to_value(&receipt)?;
-        if recovering_cleanup {
-            output["published"] = json!(false);
-        }
+        let mut output = base_receipt.clone();
         output["view"] = json!(home);
         output["home"] = json!(home);
         output["home_advance"] = advanced;
@@ -781,10 +782,9 @@ fn submit_with_status(
         Ok(output) => Ok(output),
         Err(error) => {
             eprintln!("accepted save finishing incomplete: {error}");
-            let mut output = serde_json::to_value(&receipt)?;
+            let mut output = base_receipt;
             output["status"] = json!("unavailable");
             output["check"] = json!("accepted_finish_incomplete");
-            output["failure_kind"] = json!(checked_publication::failure_kind(&error));
             if let Some(operation) = checked_publication::failure_operation(error.as_ref()) {
                 output["failure_operation"] = json!(operation);
             }
@@ -797,8 +797,12 @@ fn submit_with_status(
             output["failure_kind"] = json!(problem.kind);
             output["failure_stage"] = json!(finishing_stage);
             output["problem"] = serde_json::to_value(problem)?;
+            let version_note = version
+                .as_deref()
+                .map(|v| format!(", version {v}"))
+                .unwrap_or_default();
             output["next_action"] = json!(format!(
-                "Accepted {target}, version {version}. Reader advancement or draft cleanup is incomplete. Keep all files and the original submit arguments. Use sifttext accepted HOME for a checked reading view while finishing is blocked. This leaves HOME and draft cleanup unchanged. Once the blocking work is preserved with its owner's permission, retry the original submit arguments."
+                "Accepted {target}{version_note}. Reader advancement or draft cleanup is incomplete. Keep all files and the original submit arguments. Once the blocking work in HOME is preserved with its owner's permission, retry the original submit arguments."
             ));
             Ok(output)
         }

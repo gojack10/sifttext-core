@@ -110,7 +110,7 @@ fn classify(error: &(dyn Error + 'static)) -> (&'static str, &'static str, &'sta
         "unexpected Git authored file" => return (
             "unsafe_filesystem",
             "file is not part of the knowledge tree layout",
-            "a submitted node folder holds only node.md and child links; move this file out of the retained draft, carrying a legacy children.order list over to each child's position metadata first, then retry",
+            "a submitted node folder holds only node.md and child links; move this file out of the retained draft, then retry",
         ),
         _ => (),
     }
@@ -222,30 +222,5 @@ impl PublicationProblem {
                 "Keep all files and the original submit arguments for recovery. Inspect the repository and filesystem before retrying."),
         };
         Self { kind, paths: vec![], reason, next_action }
-    }
-}
-
-// Native workers cannot send Box<dyn Error>; preserve safe context and IO identity.
-pub(crate) enum WorkerError {
-    Io(std::io::Error),
-    Source(SourceError),
-    Other(String),
-}
-impl WorkerError {
-    pub fn capture(error: Box<dyn Error>) -> Self {
-        if let Some(issue) = error.downcast_ref::<SourceError>() {
-            return Self::Source(issue.clone());
-        }
-        match error.downcast::<std::io::Error>() {
-            Ok(error) => Self::Io(*error),
-            Err(error) => Self::Other(error.to_string()),
-        }
-    }
-    pub fn restore(self) -> Box<dyn Error> {
-        match self {
-            Self::Io(error) => error.into(),
-            Self::Source(error) => error.into(),
-            Self::Other(error) => error.into(),
-        }
     }
 }

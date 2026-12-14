@@ -20,7 +20,7 @@ For native imports, `sifttext worktree HOME --for-import` allocates the same Git
 
 ## Temporary drafts and expiry
 
-Core allocates new private drafts and internal publication views beneath the platform's temporary directory.
+Core allocates new private drafts beneath the platform's temporary directory.
 
 Before ordinary knowledge and sync commands, Core attempts cleanup at most once per hour. Temporary workspaces become eligible after 48 hours without file or directory modifications. Reads alone do not renew that period.
 
@@ -178,21 +178,11 @@ Missing authority, unsafe paths or unavailable external prerequisites stop depen
 
 continue independent permitted work.
 
-## Accepted reading and completion
+## Accepted completion and recovery
 
-`accepted HOME` returns a separate checked detached view. Its LEAN receipt includes the accepted identity and version with the reading path in `view` (`status:ready`, `home_advanced:F`).
+A submit receipt with `status:accepted_incomplete` and `check:accepted_finish_incomplete` confirms that acceptance succeeded on `refs/heads/main`, while reader advancement or completed-draft cleanup failed.
 
-Read that view when the normal home cannot move.
-
-A submit receipt with `status:accepted_incomplete` and `check:accepted_finish_incomplete` confirms that acceptance succeeded but finishing failed.
-
-Inspect the reader and draft to establish which finishing work remains.
-
-### Read while finishing is blocked
-
-Run `sifttext accepted HOME` and check its accepted identity and version before reading the returned `view`.
-
-The normal home can remain behind while that view is read. Draft cleanup still needs the original submit request.
+Inspect the reader and draft to establish which finishing work remains. Accepted commits remain inspectable directly in Git (or in a fresh private worktree) while finishing is blocked.
 
 ### Preserve a dirty reader
 
@@ -200,7 +190,7 @@ The refusal's `paths` lists each file Git reports as changed or untracked. Inspe
 
 Core generates its retrieval database at the home root's `.sifttext/index.sqlite`. An untracked root `sifttext.db` is a different file with unknown ownership. Do not delete, relocate or ignore it merely to advance the reader.
 
-Leave the blocking file and normal home unchanged while ownership or preservation authority is unknown. Hand reader recovery to the owner and use the accepted view for reading in the meantime.
+Leave the blocking file and normal home unchanged while ownership or preservation authority is unknown. Hand reader recovery to the owner.
 
 Keep the draft and pending journals with the exact original submit arguments. After an authorized recovery resolves the blocker, retry those arguments to finish the pending save. `advance HOME` alone does not finish pending draft cleanup.
 
@@ -210,7 +200,7 @@ it does not resubmit knowledge.
 
 Inspect ownership first.
 
-Retire completed invocation-owned disposable views through their normal cleanup path. Active or unresolved submitted work is not disposable scratch. Apply Temporary drafts and expiry only within its documented scope. Outside that policy, unknown or edited views remain.
+Active or unresolved submitted work is not disposable scratch. Apply Temporary drafts and expiry only within its documented scope. Outside that policy, unknown or edited views remain.
 
 For stale retrieval use `index STORE`, which refreshes the current parseable draft without certifying publication.
 

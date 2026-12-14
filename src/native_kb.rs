@@ -2,7 +2,7 @@
 //! The installed executable never needs the build checkout or a private KB path.
 use crate::{Policy, Result, local};
 use serde_json::Value;
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::path::Path;
 
 /// Documentation ownership comes from this executable's bundled, Git-tracked
 /// seed, never a customer-supplied exemption flag or a check receipt. These
@@ -14,27 +14,17 @@ pub(crate) fn documentation(id: &str) -> bool {
     ).collect()).contains(id)
 }
 
-/// Existing homes are recognized before even materializing the default seed.
+/// Existing homes are recognized before touching the destination.
 pub fn init(policy: &Policy, home: &Path) -> Result<Value> {
-    if fs::symlink_metadata(home).is_ok() {
-        return local::init(policy, home, None);
-    }
-    let seed = crate::scratch::Directory::new()?;
-    materialize(seed.path())?;
-    local::init(policy, home, Some(seed.path()))
-}
-
-fn materialize(path: &Path) -> Result<()> {
-    for dir in DIRS {
-        fs::create_dir(path.join(dir))?;
-    }
-    for (name, text) in FILES {
-        fs::write(path.join(name), text.as_bytes())?;
-    }
-    for (name, target) in LINKS {
-        symlink(target, path.join(name))?;
-    }
-    Ok(())
+    local::init_starter(
+        policy,
+        home,
+        local::Starter::Native {
+            dirs: DIRS,
+            files: FILES,
+            links: LINKS,
+        },
+    )
 }
 
 // Generated at build time; authored text exists only in the native files.

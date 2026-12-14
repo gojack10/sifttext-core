@@ -87,7 +87,7 @@ static int entry(ext2_ino_t dir, int type, struct ext2_dir_entry *d, int off,
   name[n] = 0;
   if ((int)strlen(name) != n ||
       (!uuid_name(name) && strcmp(name, ".keep") && strcmp(name, "node.md") &&
-       strcmp(name, "children") && strcmp(name, "children.order")))
+       strcmp(name, "children")))
     exit(3);
   if (snprintf(path, sizeof path, "%s/%s", l->path, name) >= (int)sizeof path)
     exit(3);

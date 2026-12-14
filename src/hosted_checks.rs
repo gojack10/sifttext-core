@@ -262,10 +262,7 @@ fn render_result(value: &Value, disclose_retention: bool) -> String {
 }
 
 pub fn is_command(command: &str) -> bool {
-    matches!(
-        command,
-        "slop-check" | "epistemic-check" | "check-result" | "credits"
-    )
+    matches!(command, "slop-check" | "check-result" | "credits")
 }
 
 fn checkout(access: &mut SyncAccess, saved_key: Option<&str>) -> Result<()> {
@@ -763,34 +760,6 @@ pub fn publication_record(check: &Value) -> Value {
         }
     }
     record
-}
-
-/// Remove the former per-node copies. Exact-tree receipts remain authoritative.
-pub(crate) fn retire_node_results(common: &Path) -> Result<()> {
-    let root = common.join("sifttext-hosted-checks");
-    let records = root.join("nodes");
-    if !records.try_exists()? { return Ok(()); }
-    crate::real_dir(&root)?;
-    crate::real_dir(&records)?;
-    for entry in std::fs::read_dir(&records)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((id, hash)) = name.to_str().and_then(|name| name.strip_suffix(".json"))
-            .and_then(|name| name.rsplit_once('-')) else { continue };
-        if !entry.file_type()?.is_file() || !crate::uuid(id) || hash.len() != 64
-            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            continue;
-        }
-        let record: Value = serde_json::from_slice(&crate::read_regular(&entry.path())?)?;
-        if record["node"] == id && record["review_sha256"] == hash
-            && record["response"]["complete"] == true
-        {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    if std::fs::read_dir(&records)?.next().is_none() { std::fs::remove_dir(&records)?; }
-    Ok(())
 }
 
 /// Apply current documentation policy to a historical display without changing

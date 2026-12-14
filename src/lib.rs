@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -41,7 +41,6 @@ pub mod checked_publication;
 mod checked_publication_attribution;
 pub mod claude_chat;
 pub mod openai_cloud_thread;
-mod coherent_capture;
 pub(crate) mod git_snapshot;
 pub mod hosted_checks;
 pub mod hosted_drafter;
@@ -70,9 +69,8 @@ pub mod scratch;
 pub(crate) mod search_document;
 #[path = "vendor/leviathan/snippet.rs"]
 pub(crate) mod snippet;
-pub mod status;
+pub(crate) mod status;
 pub mod token_count;
-pub(crate) mod token_metadata;
 pub mod updates;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -225,60 +223,59 @@ pub fn parse_markdown(text: &str) -> Result<Authored> {
     Ok(markdown(text)?.authored)
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum Entry {
-    File(Vec<u8>),
-    /// Invocation-local captured bytes, never an authority for later source reads.
-    FileRef { source: PathBuf, len: u64, digest: [u8; 32] },
-    Link(PathBuf),
-    Dir,
+pub(crate) fn authored_path(p: &Path) -> bool {
+    let parts: Vec<_> = p.components().collect();
+    parts.first().is_some_and(|p| p.as_os_str() == "trees")
+        || (parts.len() >= 2
+            && parts[0].as_os_str() == "nodes"
+            && (parts.len() == 2
+                || ["node.md", "children"]
+                    .iter()
+                    .any(|n| parts[2].as_os_str() == *n)))
 }
 
-impl Entry {
-    fn file_identity(&self) -> Option<(u64, [u8; 32])> {
-        match self {
-            Self::File(bytes) => Some((bytes.len() as u64, Sha256::digest(bytes).into())),
-            Self::FileRef { len, digest, .. } => Some((*len, *digest)),
-            _ => None,
-        }
+/// One Markdown grammar and intrinsic identity boundary for Git inputs.
+pub(crate) fn node_markdown<'a>(bytes: &'a [u8], id: &str) -> Result<Markdown<'a>> {
+    let file = PathBuf::from(format!("nodes/{id}/node.md"));
+    let parsed = source_error::context(
+        (|| markdown(std::str::from_utf8(bytes)?))(),
+        &file,
+        None,
+    )?;
+    let authored = &parsed.authored;
+    candidate_validation::structural_guard(
+        authored.id == id,
+        Some(id),
+        Some(&authored.id),
+        "src/lib.rs:Store.read_view/node_uuid_identity",
+        "duplicate/mismatched node UUID",
+    )?;
+    for (field, value) in [
+        ("name", &authored.name),
+        ("micro_summary", &authored.micro_summary),
+    ] {
+        source_error::context(
+            require(!value.trim().is_empty(), "blank node name/micro-summary"),
+            &file,
+            Some(field),
+        )?;
     }
-
-    pub(crate) fn bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
-        match self {
-            Self::File(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
-            Self::FileRef { source, len, digest } => {
-                let bytes = read_regular(source)?;
-                require(bytes.len() as u64 == *len && <[u8; 32]>::from(Sha256::digest(&bytes)) == *digest,
-                    "captured file changed")?;
-                Ok(std::borrow::Cow::Owned(bytes))
-            }
-            _ => Err("captured entry is not a file".into()),
-        }
+    for reference in &authored.see_also {
+        source_error::context(
+            require(uuid(&reference.target), "reference target is not a UUID"),
+            &file,
+            Some("see_also.target"),
+        )?;
+        source_error::context(
+            require(
+                !reference.reason.trim().is_empty(),
+                "blank relationship reason",
+            ),
+            &file,
+            Some("see_also.reason"),
+        )?;
     }
-
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::File(a), Self::File(b)) => a == b,
-            (Self::File(_) | Self::FileRef { .. }, Self::File(_) | Self::FileRef { .. }) =>
-                self.file_identity() == other.file_identity(),
-            (Self::Link(a), Self::Link(b)) => a == b,
-            (Self::Dir, Self::Dir) => true,
-            _ => false,
-        }
-    }
-}
-impl Eq for Entry {}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Store {
-    pub(crate) path: PathBuf,
-    pub(crate) nodes: BTreeMap<String, Authored>,
-    pub(crate) children: BTreeMap<String, Vec<String>>,
-    pub(crate) roots: Vec<String>,
-    pub(crate) inventory: BTreeMap<PathBuf, Entry>,
+    Ok(parsed)
 }
 
 fn real_dir(path: &Path) -> Result<()> {
@@ -311,26 +308,6 @@ fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-// Legacy empty homes tracked this marker. It is structural, never a node.
-fn node_entries(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = entries(path)?;
-    paths.retain(|p| p.file_name().is_none_or(|n| n != ".keep"));
-    let marker = path.join(".keep");
-    if fs::symlink_metadata(&marker).is_ok() {
-        source_error::context(
-            (|| {
-                require(
-                    read_regular(&marker)?.is_empty(),
-                    "nonempty node directory marker",
-                )
-            })(),
-            Path::new("nodes/.keep"),
-            None,
-        )?;
-    }
-    Ok(paths)
-}
-
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     require(
@@ -356,213 +333,6 @@ fn name(path: &Path) -> Result<String> {
         .to_owned())
 }
 
-fn safe_link(path: &Path, expected: &Path, destination: &Path) -> Result<()> {
-    require(
-        fs::symlink_metadata(path)?.file_type().is_symlink(),
-        "child/root entry must be a symlink",
-    )?;
-    require(
-        fs::read_link(path)? == expected,
-        "unsafe child/root link target",
-    )?;
-    require(
-        fs::canonicalize(path)? == destination,
-        "link does not name its canonical node",
-    )
-}
-
-fn inventory(path: &Path, root: &Path, result: &mut BTreeMap<PathBuf, Entry>) -> Result<()> {
-    let paths = entries(path)?;
-    if path == root.join("nodes") && paths.len() >= 64 {
-        // Only disjoint node subtrees run concurrently; complete physical
-        // sweeps and both real byte inventories still bracket this work.
-        let (startup, batches) = thread::scope(|scope| {
-            let mut workers = Vec::new();
-            let mut startup = Ok(());
-            for chunk in paths.chunks(paths.len().div_ceil(4)) {
-                match thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut batch = BTreeMap::new();
-                    inventory_entries(chunk, root, &mut batch, false)
-                        .map(|()| batch)
-                        // Box<dyn Error> is not Send. Keep IO identity intact;
-                        // fixed native guard errors retain their exact strings.
-                        .map_err(source_error::WorkerError::capture)
-                }) {
-                    Ok(worker) => workers.push(worker),
-                    Err(error) => {
-                        startup = Err(error);
-                        break;
-                    }
-                }
-            }
-            let batches = workers
-                .into_iter()
-                .map(|worker| worker.join())
-                .collect::<Vec<_>>();
-            (startup, batches)
-        });
-        // Drain every worker before returning any error or accepting bytes.
-        startup?;
-        for batch in batches {
-            let batch = batch
-                .map_err(|_| "inventory worker panicked")?
-                .map_err(source_error::WorkerError::restore)?;
-            result.extend(batch);
-        }
-        Ok(())
-    } else {
-        inventory_entries(&paths, root, result, false)
-    }
-}
-
-fn inventory_entries(
-    paths: &[PathBuf],
-    root: &Path,
-    result: &mut BTreeMap<PathBuf, Entry>,
-    compact: bool,
-) -> Result<()> {
-    for p in paths {
-        let rel = p.strip_prefix(root)?.to_path_buf();
-        source_error::context(
-            (|| -> Result<()> {
-                if rel == Path::new(".git") {
-                    return Ok(());
-                }
-                if rel == Path::new("nodes/.keep") {
-                    let bytes = read_regular(p)?;
-                    require(bytes.is_empty(), "nonempty node directory marker")?;
-                    result.insert(rel.clone(), Entry::File(bytes));
-                    return Ok(());
-                }
-                // SQLite is derived, can exceed the authored-file limit, and changes
-                // during refresh. Never feed cache bytes back into authored validation.
-                if [
-                    ".sifttext/index.sqlite",
-                    ".sifttext/index.sqlite-journal",
-                    ".sifttext/index.sqlite-wal",
-                    ".sifttext/index.sqlite-shm",
-                    ".sifttext/refresh.lock",
-                ]
-                .iter()
-                .any(|cache| rel == Path::new(cache))
-                {
-                    let meta = fs::symlink_metadata(&p)?;
-                    require(meta.is_file(), "unsafe derived cache entry")?;
-                    return Ok(());
-                }
-                if token_metadata::derived(&rel) && token_metadata::safe_derived(&p)? {
-                    return Ok(());
-                }
-                if outlines::derived(&rel) {
-                    outlines::safe_derived(&p)?;
-                    return Ok(());
-                }
-                let parts: Vec<_> = rel.components().collect();
-                if parts.len() == 3
-                    && parts[0].as_os_str() == "nodes"
-                    && uuid(parts[1].as_os_str().to_str().unwrap_or_default())
-                    && parts[2].as_os_str() == "artifacts"
-                {
-                    // Node-owned local work is not knowledge. Check only the container:
-                    // never traverse, hash, copy or serialize files/projects/link targets.
-                    real_dir(&p)?;
-                    return Ok(());
-                }
-                if rel.parent() == Some(Path::new("nodes")) {
-                    real_dir(&p)?;
-                    require(
-                        uuid(&name(&p)?),
-                        "node directory is not a canonical full UUID",
-                    )?;
-                }
-                let authored_file = parts.len() == 3
-                    && parts[0].as_os_str() == "nodes"
-                    && ["node.md", "children.order"]
-                        .iter()
-                        .any(|n| parts[2].as_os_str() == *n);
-                let meta = fs::symlink_metadata(&p)?;
-                let file = || -> Result<Entry> {
-                    let bytes = read_regular(p)?;
-                    Ok(if compact {
-                        Entry::FileRef {
-                            source: p.clone(), len: bytes.len() as u64,
-                            digest: Sha256::digest(&bytes).into(),
-                        }
-                    } else { Entry::File(bytes) })
-                };
-                let e = if authored_file {
-                    file()?
-                } else if meta.file_type().is_symlink() {
-                    // Only relationship directories may contain links, already checked individually.
-                    let parts: Vec<_> = rel.components().collect();
-                    require(
-                        (parts.len() == 2 && parts[0].as_os_str() == "trees")
-                            || (parts.len() == 4
-                                && parts[0].as_os_str() == "nodes"
-                                && parts[2].as_os_str() == "children"),
-                        "unsafe unrelated symlink",
-                    )?;
-                    Entry::Link(fs::read_link(&p)?)
-                } else if meta.is_dir() {
-                    if compact {
-                        inventory_entries(&entries(p)?, root, result, true)?;
-                    } else {
-                        inventory(&p, root, result)?;
-                    }
-                    Entry::Dir
-                } else {
-                    file()?
-                };
-                result.insert(rel.clone(), e);
-                Ok(())
-            })(),
-            &rel,
-            None,
-        )?;
-    }
-    Ok(())
-}
-
-impl Store {
-    pub(crate) fn read(path: &Path) -> Result<Self> {
-        Ok(Self::capture_mode(path, false)?.0)
-    }
-
-    pub(crate) fn capture_mode(
-        path: &Path,
-        compact: bool,
-    ) -> Result<(Self, coherent_capture::Metadata)> {
-        real_dir(path)?;
-        let path = fs::canonicalize(path)?;
-        let (files, dirs) = Self::inventory_mode(&path, compact)?;
-        coherent_capture::from_inventory_mode(path, files, dirs, compact)
-    }
-
-    // Shared by initial parsing and freshness-only recapture.
-    pub(crate) fn inventory_mode(
-        path: &Path,
-        compact: bool,
-    ) -> Result<(BTreeMap<PathBuf, Entry>, BTreeMap<String, PathBuf>)> {
-        real_dir(path)?;
-        real_dir(&path.join("nodes"))?;
-        real_dir(&path.join("trees"))?;
-        let mut files = BTreeMap::new();
-        if compact {
-            inventory_entries(&entries(path)?, path, &mut files, true)?;
-        } else {
-            inventory(path, path, &mut files)?;
-        }
-        let mut dirs = BTreeMap::new();
-        for (rel, entry) in &files {
-            if rel.parent() == Some(Path::new("nodes")) && rel != Path::new("nodes/.keep") {
-                require(matches!(entry, Entry::Dir), "not a real node directory")?;
-                dirs.insert(name(rel)?, path.join(rel));
-            }
-        }
-        Ok((files, dirs))
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WireNode {
     id: usize,
@@ -575,23 +345,6 @@ pub(crate) struct Graph {
     assets: usize,
     roots: Vec<usize>,
     nodes: Vec<WireNode>,
-}
-
-// Shape.valid proves erasure of payload/assets and reference reason zero/nonzero
-// normalization preserve Spec.valid. Every authored reference has a positive reason.
-fn encode_shape(s: &Store) -> Graph {
-    let symbols: HashMap<_, _> = s.nodes.keys().enumerate()
-        .map(|(i, id)| (id.as_str(), i + 1)).collect();
-    let id = |s: &str| symbols.get(s).copied().unwrap_or(0);
-    Graph {
-        assets: 0,
-        roots: s.roots.iter().map(|s| id(s)).collect(),
-        nodes: s.nodes.values().map(|n| WireNode {
-            id: id(&n.id), payload: 0,
-            children: s.children[&n.id].iter().map(|s| id(s)).collect(),
-            refs: n.see_also.iter().map(|r| (id(&r.target), 1)).collect(),
-        }).collect(),
-    }
 }
 
 // Hash the exact normalized shape sent to the same compiled full validator.
@@ -677,30 +430,6 @@ fn graph_cache_record(directory: &Path, key: &str) -> Result<()> {
     let mut marker = tempfile::NamedTempFile::new_in(directory)?;
     marker.write_all(native_graph_marker(key).as_bytes())?;
     marker.persist(directory.join("latest"))?;
-    Ok(())
-}
-
-pub(crate) fn retire_graph_markers(common: &Path) -> Result<()> {
-    let directory = common.join("sifttext-valid-graphs");
-    if !directory.try_exists()? { return Ok(()); }
-    real_dir(&directory)?;
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(key) = name.to_str() else { continue };
-        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !entry.file_type()?.is_file()
-        {
-            continue;
-        }
-        let file = entry.path();
-        if read_regular(&file).is_ok_and(|bytes| {
-            bytes == native_graph_marker(key).as_bytes()
-                || bytes == format!("sifttext-valid-graph-v1 {key}\n").as_bytes()
-        }) {
-            fs::remove_file(file)?;
-        }
-    }
     Ok(())
 }
 
@@ -839,11 +568,6 @@ impl Policy {
         words.push(1);
         extend_graph_words(&mut words, graph)?;
         eval_bend_policy(&words)
-    }
-
-    pub(crate) fn graph_valid(&self, s: &Store) -> Result<bool> {
-        self.graph_evaluation(&encode_shape(s), &s.path, None)
-            .map(|result| result.valid)
     }
 
     pub(crate) fn graph_valid_git(
