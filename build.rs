@@ -38,9 +38,32 @@ fn ordinary_vocabulary(out: &Path) {
     packed.flush().unwrap();
 }
 
+fn skip_derived_kb_entry(name: &str) -> bool {
+    let mut parts = name.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("nodes"), Some(_), Some(entry), None)
+            if matches!(
+                entry,
+                "outline.lean"
+                    | "outline.full.lean"
+                    | "outline.lean.meta.json"
+                    | "outline.full.lean.meta.json"
+                    | "node.meta.json"
+                    | "node.meta.lock"
+                    | "parent"
+                    | "links-to"
+                    | "linked-from"
+            )
+    )
+}
+
 fn walk(root: &Path, path: &Path, dirs: &mut String, files: &mut String, links: &mut String) {
-    println!("cargo:rerun-if-changed={}", path.display());
     let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+    if skip_derived_kb_entry(name) {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", path.display());
     let meta = fs::symlink_metadata(path).unwrap();
     if meta.is_symlink() {
         let target = fs::read_link(path).unwrap();
