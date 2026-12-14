@@ -596,6 +596,16 @@ pub(super) fn import(
     }
     let policy_id = sifttext_file_graph::sha256(&serde_json::to_vec(&settings(&store.home)?)?);
     let local_tip = head(&store.home)?;
+    let worktree = store
+        .root
+        .join(format!("selected-repair-{}", &incoming[..16]));
+    let resolved_repair = |blocked: &Value| {
+        blocked["contribution"].as_str().is_some_and(|c| {
+            oid(c).is_ok()
+                && ancestor(&store.home, c, &local_tip)
+                && worktree.try_exists().is_ok_and(|exists| !exists)
+        })
+    };
     if state
         .projection
         .as_ref()
@@ -604,6 +614,7 @@ pub(super) fn import(
             blocked["incoming"] == incoming
                 && blocked["local_tip"] == local_tip
                 && blocked["policy_id"] == policy_id
+                && !resolved_repair(blocked)
                 // The removed blanket guard must not strand its old notice.
                 && blocked["check"].as_str() != Some("concurrent local and hosted topology needs local reconciliation before sharing can change")
         })
@@ -685,9 +696,6 @@ pub(super) fn import(
             return Err("hosted deletion has local artifacts; preserve/rehome them locally".into());
         }
     }
-    let worktree = store
-        .root
-        .join(format!("selected-repair-{}", &incoming[..16]));
     let journal = store.root.join(format!("translation-{incoming}.json"));
     let contribution = if journal.try_exists()? {
         let saved: Mapping = serde_json::from_slice(&fs::read(&journal)?)?;
@@ -763,6 +771,18 @@ pub(super) fn import(
         )?;
         contribution
     };
+    if !worktree.try_exists()? && ancestor(&store.home, &contribution, &head(&store.home)?) {
+        // User resolved and submitted the retained repair worktree locally.
+        // Map to the translated contribution, NOT the combined accepted tip:
+        // local concurrent edits must remain concurrent to the next hosted delta.
+        mapping(store, incoming, &contribution)?;
+        if let Some(p) = &mut state.projection {
+            p.received = Some(incoming.into());
+            p.blocked = None;
+            p.local.clear();
+        }
+        return store.save(state);
+    }
     let guide = store
         .root
         .join(format!("selected-repair-{}.md", &incoming[..16]));
