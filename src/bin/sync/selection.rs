@@ -647,7 +647,6 @@ pub(super) fn import(
                 ),
             ],
         )?;
-        scoped_history(store, incoming, HistoryScope::Received)?;
         receive(store, state, runtime, incoming, None)?;
         if !ancestor(&store.home, incoming, &head(&store.home)?) {
             return Err("legacy hosted contribution needs retained local reconciliation".into());

@@ -406,98 +406,6 @@ fn checked_response(response: (u16, Value)) -> Result<Value> {
         }
     }
 }
-enum HistoryScope<'a> {
-    Received,
-    Publication { hosted: Option<&'a str> },
-}
-// Inspect received knowledge paths separately from new publication ancestry.
-// Already-hosted history may retain provenance; new uploads may not introduce it.
-fn scoped_history(store: &Store, revision: &str, scope: HistoryScope<'_>) -> Result<()> {
-    if !fs::symlink_metadata(store.home.join(".git/shallow"))
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Err("sync requires complete reachable history, not a shallow repository".into());
-    }
-    // This ref names a closure checked by the EXACT allowlist below, not native
-    // acceptance or an upload acknowledgement. Bump its version when that policy
-    // changes; the old installed/main v1 JSON tree sets are deliberately not reused.
-    let (scoped, received, hosted) = match scope {
-        HistoryScope::Received => (
-            "refs/sifttext-sync/scope/received-knowledge-paths-v1",
-            true,
-            None,
-        ),
-        HistoryScope::Publication { hosted } => (
-            "refs/sifttext-sync/scope/publication-paths-v3",
-            false,
-            hosted,
-        ),
-    };
-    let boundary = git(
-        &store.home,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(objecttype) %(symref)",
-            scoped,
-        ],
-    )?;
-    let boundary = boundary
-        .split_once(' ')
-        .filter(|(sha, kind)| oid(sha).is_ok() && *kind == "commit")
-        .map(|(sha, _)| sha);
-    if boundary == Some(revision) {
-        return Ok(());
-    }
-    // Git excludes only the previously inspected closure. Initial/unrelated
-    // histories still walk their unknown closure; missing objects fail normally.
-    let mut args = vec!["rev-list", "--format=%T", "--no-commit-header", revision];
-    let exclusions = boundary
-        .into_iter()
-        .chain(hosted)
-        .map(|sha| oid(sha).map(|sha| format!("^{sha}")))
-        .collect::<Result<Vec<_>>>()?;
-    args.extend(exclusions.iter().map(String::as_str));
-    let inventory = git(&store.home, &args)?;
-    let trees: BTreeSet<_> = inventory.lines().collect();
-    for tree in trees {
-        oid(tree)?;
-        for line in git(&store.home, &["ls-tree", "-r", tree])?.lines() {
-            let (meta, path) = line.split_once('\t').ok_or("invalid tree inventory")?;
-            let parts: Vec<_> = path.split('/').collect();
-            let regular = meta.starts_with("100644 blob ");
-            let link = meta.starts_with("120000 blob ");
-            let uuid = |s: &str| {
-                s.len() == 36
-                    && s.bytes().enumerate().all(|(i, b)| {
-                        if [8, 13, 18, 23].contains(&i) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_hexdigit()
-                        }
-                    })
-            };
-            let allowed = match parts.as_slice() {
-                [".gitignore"] | ["nodes", ".keep"] | ["trees", ".keep"] => regular,
-                // Historical pre-November commits still contain children.order; keep
-                // allowlisted while history_scope walks full rev-list on new devices.
-                ["nodes", id, "node.md" | "children.order"] => regular && uuid(id),
-                ["nodes", id, "session-sources.json"] => received && regular && uuid(id),
-                ["nodes", id, "children", ".keep"] => regular && uuid(id),
-                ["nodes", id, "children", child] => link && uuid(id) && uuid(child),
-                ["trees", id] => link && uuid(id),
-                _ => false,
-            };
-            if !allowed {
-                return Err("sync scope excludes non-knowledge history or session attachments; use a dedicated selected knowledge home (no data removed)".into());
-            }
-        }
-    }
-    if !inventory.is_empty() {
-        // Only this subsystem's single boundary moves; no pruning of other refs.
-        git(&store.home, &["update-ref", "--no-deref", scoped, revision])?;
-    }
-    Ok(())
-}
 fn enrollment_home(home: &Path) -> Result<()> {
     const IGNORE: &[u8] = b"/.sifttext/\n/nodes/*/node.meta.json\n/nodes/*/outline*.lean\n/nodes/*/outline*.lean.meta.json\n";
     if fs::read(home.join(".gitignore"))? != IGNORE {
@@ -538,7 +446,6 @@ fn upload(
     {
         return Ok(());
     }
-    scoped_history(store, commit, HistoryScope::Publication { hosted: remote })?;
     let bundle = tempfile::NamedTempFile::new_in(&store.root)?;
     let path = bundle.path().to_str().ok_or("non-UTF8 bundle")?;
     let exclusion = remote
@@ -833,7 +740,6 @@ fn cycle_inner(store: &Store, state: &mut State, runtime: &Path, run_pickup: boo
                     import_bundle(&publication, bundle.path(), incoming)?;
                 }
             }
-            scoped_history(&publication, incoming, HistoryScope::Received)?;
             if let Err(error) = selection::import(store, &publication, state, runtime, incoming) {
                 retain_selected_error(store, state, incoming, &error.to_string())?;
                 return Err(error);
