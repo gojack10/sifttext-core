@@ -449,6 +449,7 @@ pub(super) fn project(
 
 fn inverse(
     full: &Snapshot,
+    current: &Snapshot,
     baseline: &Snapshot,
     remote: &Snapshot,
     policy: &Settings,
@@ -458,9 +459,11 @@ fn inverse(
     let incoming = remote.nodes()?;
     let selected = full.selected(policy)?;
     let full_parents = full.parents()?;
+    let current_parents = current.parents()?;
     let base_parents = baseline.parents()?;
     let remote_parents = remote.parents()?;
     let mut result = full.clone();
+    let mut rehomed_local_children = Vec::new();
     for id in visible.union(&incoming) {
         let path = format!("nodes/{id}/node.md");
         let before = baseline.files.get(&path);
@@ -493,12 +496,19 @@ fn inverse(
             text = references(&text, &refs)?;
             result.put(path, "100644", text.into_bytes());
         } else {
-            if full
+            // Check current accepted HEAD rather than only the old baseline so
+            // rehoming local-only children locally actually unblocks sync.
+            if current
                 .children(id)?
                 .iter()
                 .any(|child| !visible.contains(child))
             {
                 return Err("hosted deletion has local-only children; rehome locally".into());
+            }
+            for child in full.children(id)? {
+                if !visible.contains(&child) {
+                    rehomed_local_children.push(child);
+                }
             }
             result
                 .files
@@ -508,6 +518,28 @@ fn inverse(
     let nodes = result.nodes()?;
     let mut parents = full_parents.clone();
     parents.retain(|child, parent| nodes.contains(child) && nodes.contains(parent));
+    for child in &rehomed_local_children {
+        if nodes.contains(child)
+            && let Some(new_parent) = current_parents.get(child)
+            && nodes.contains(new_parent)
+            && new_parent != child
+        {
+            // Adopt the user's local rehoming target if present in baseline so
+            // 3-way Git merge converges cleanly without spurious root links.
+            let mut cursor = Some(new_parent.as_str());
+            let mut cyclic = false;
+            while let Some(node) = cursor {
+                if node == child {
+                    cyclic = true;
+                    break;
+                }
+                cursor = parents.get(node).map(String::as_str);
+            }
+            if !cyclic {
+                parents.insert(child.clone(), new_parent.clone());
+            }
+        }
+    }
     for id in &incoming {
         if original.contains(id) && !visible.contains(id) {
             return Err("hosted identity collides with local-only knowledge".into());
@@ -567,6 +599,12 @@ fn inverse(
         }
         children.insert(id.clone(), order);
     }
+    for (child, parent) in &parents {
+        let entry = children.entry(parent.clone()).or_default();
+        if !entry.contains(child) {
+            entry.push(child.clone());
+        }
+    }
     result.topology(&nodes, &children, &parents)?;
     let now = result.selected(policy)?;
     if original
@@ -615,8 +653,17 @@ pub(super) fn import(
                 && blocked["local_tip"] == local_tip
                 && blocked["policy_id"] == policy_id
                 && !resolved_repair(blocked)
-                // The removed blanket guard must not strand its old notice.
-                && blocked["check"].as_str() != Some("concurrent local and hosted topology needs local reconciliation before sharing can change")
+                // Checks that depend on untracked local disk state (artifacts or
+                // retained worktrees) must be re-evaluated even when Git HEAD and
+                // policy_id are unchanged.
+                && !matches!(
+                    blocked["check"].as_str(),
+                    Some(
+                        "concurrent local and hosted topology needs local reconciliation before sharing can change"
+                            | "hosted deletion has local artifacts; preserve/rehome them locally"
+                            | "interrupted translation draft retained; inspect before retry"
+                    )
+                )
         })
     {
         return Err("hosted contribution remains in local reconciliation; follow retained guide before retrying unchanged work".into());
@@ -672,10 +719,10 @@ pub(super) fn import(
     }
     let policy = settings(&store.home)?;
     let full = Snapshot::read(&store.home, &base.local)?;
+    let current = Snapshot::read(&store.home, &head(&store.home)?)?;
     let baseline = Snapshot::read(&publication.home, &base.published)?;
     let remote = Snapshot::read(&publication.home, incoming)?;
-    let result = inverse(&full, &baseline, &remote, &policy)?;
-    let current = Snapshot::read(&store.home, &head(&store.home)?)?;
+    let result = inverse(&full, &current, &baseline, &remote, &policy)?;
     let original_ids = full.nodes()?;
     let current_ids = current.nodes()?;
     if remote
