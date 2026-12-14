@@ -981,6 +981,28 @@ pub(crate) fn materialize_nodes(path: &Path, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Add any conflicted `nodes/<uuid>/...` directories to a sparse worktree's cone
+/// so resolving conflicts and running ordinary `git add` works without `--sparse`.
+pub(crate) fn materialize_conflict_nodes(path: &Path) -> Result<()> {
+    if !sparse_checkout(path)? {
+        return Ok(());
+    }
+    let conflicts = reader_git(path, &["diff", "--name-only", "--diff-filter=U"])?;
+    let ids: Vec<String> = conflicts
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('/');
+            match (parts.next(), parts.next()) {
+                (Some("nodes"), Some(id)) if crate::uuid(id) => Some(id.to_owned()),
+                _ => None,
+            }
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    materialize_nodes(path, &ids)
+}
+
 /// Resolve from Git's logical inventory: omitted tracked nodes and new authored
 /// files both participate; actual unstaged/staged deletions do not.
 fn resolve_node(home: &Path, prefix: &str) -> Result<String> {

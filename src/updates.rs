@@ -1212,6 +1212,7 @@ fn merge_knowledge(
         git(&draft, &["merge", "--allow-unrelated-histories", "--no-ff", "--no-commit", &upstream])
     };
     if baseline.is_none() {
+        let _ = local::materialize_conflict_nodes(&draft);
         return Ok(json!({
             "status":"needs_agent", "reason":"instruction_history_missing",
             "worktree":draft, "official_revision":upstream,
@@ -1222,6 +1223,7 @@ fn merge_knowledge(
         }));
     }
     if let Err(error) = merge {
+        let _ = local::materialize_conflict_nodes(&draft);
         let conflicts = git(&draft, &["diff", "--name-only", "--diff-filter=U"])?;
         let paths = repair_paths(policy, &state.home)?;
         return Ok(
@@ -1696,6 +1698,7 @@ fn rollback(root: &Path, state: &mut State, submission: &mut Option<Value>) -> R
         });
         persist(&root.join("state.json"), state)?;
         if let Err(error) = git(&path, &["apply", "--reverse", "--3way", "--index", "--", text(patch.path())?]) {
+            let _ = local::materialize_conflict_nodes(&path);
             return Ok(
                 json!({"status":"needs_agent","worktree":path,"error":error.to_string(),"resume":"sifttext update --resume","reason":"resolve rollback in this retained worktree; active release unchanged"}),
             );

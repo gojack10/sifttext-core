@@ -700,22 +700,23 @@ fn execute(
         submitted.clone()
     } else {
         r.check = "git_file_conflict";
-        require(
-            run(
-                &view,
-                &[
-                    "merge",
-                    "--no-commit",
-                    "--no-ff",
-                    "--no-edit",
-                    "--no-overwrite-ignore",
-                    &main,
-                ],
-            )?
-            .status
-            .success(),
-            "Git conflict",
-        )?;
+        if !run(
+            &view,
+            &[
+                "merge",
+                "--no-commit",
+                "--no-ff",
+                "--no-edit",
+                "--no-overwrite-ignore",
+                &main,
+            ],
+        )?
+        .status
+        .success()
+        {
+            let _ = crate::local::materialize_conflict_nodes(&view);
+            return Err("Git conflict".into());
+        }
         let tree = git(&view, &["write-tree"])?;
         let metadata = git(
             &view,
