@@ -897,17 +897,54 @@ fn refresh(
 
 /// Explicit repair of lost/damaged generated outputs. Ordinary retrieval trusts
 /// the completed generation instead of inspecting every unrelated output file.
+fn corrupt_sqlite_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(rusqlite::Error::SqliteFailure(sqlite, _)) = error.downcast_ref() {
+            if matches!(
+                sqlite.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) {
+                return true;
+            }
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
 pub(crate) fn repair(policy: &Policy, path: &Path) -> Result<(String, i64)> {
     let root = knowledge_root(path)?;
     {
         let directory = cache_directory(&root, true)?;
         let _lock = lock(&directory)?;
-        let mut connection = open_cache(&directory, true)?;
-        setup(&connection, false)?;
-        let tx = connection.transaction()?;
-        put(&tx, "artifacts_ready", "0")?;
-        tx.execute("DELETE FROM metadata WHERE key IN ('schema','git_tree','git_head')", [])?;
-        tx.commit()?;
+        let reset = (|| -> Result<()> {
+            let mut connection = open_cache(&directory, true)?;
+            setup(&connection, false)?;
+            let tx = connection.transaction()?;
+            put(&tx, "artifacts_ready", "0")?;
+            tx.execute("DELETE FROM metadata WHERE key IN ('schema','git_tree','git_head')", [])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = reset {
+            if corrupt_sqlite_error(err.as_ref()) {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let p = directory.join(format!("index.sqlite{suffix}"));
+                    match fs::symlink_metadata(&p) {
+                        Ok(_) => {
+                            safe_regular(&p)?;
+                            fs::remove_file(&p)?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            } else {
+                return Err(err);
+            }
+        }
     }
     prepare(policy, &root, None)
 }
