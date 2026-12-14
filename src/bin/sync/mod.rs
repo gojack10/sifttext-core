@@ -34,9 +34,6 @@ struct State {
     #[serde(default)]
     binding: Binding,
     uploaded: Option<String>,
-    /// Non-content local diagnostics, never an authorization credential.
-    #[serde(default)]
-    hosted_check: Option<Value>,
     #[serde(default)]
     pending: Option<Pending>,
     // Independent continuations, not a queue: each received history gets the
@@ -705,7 +702,6 @@ fn upload(
     commit: &str,
     consent_home: &Path,
     policy: &selection::Settings,
-    runtime: &Path,
 ) -> Result<()> {
     if remote == Some(commit) {
         if state.uploaded.as_deref() != Some(commit) {
@@ -725,25 +721,6 @@ fn upload(
         return Ok(());
     }
     scoped_history(store, commit, HistoryScope::Publication { hosted: remote })?;
-    // Only the sharing projection reaches the checker. Never inspect the full
-    // private home here, and never trust a caller-authored pass marker.
-    let check = sifttext_file_graph::hosted_checks::sync_publication(
-        &super::checked_policy(runtime)?, &store.home, consent_home, remote, commit, &exchange.auth,
-    );
-    let mut metadata = sifttext_file_graph::hosted_checks::publication_record(&check);
-    metadata["publication"] = json!(commit);
-    metadata["replication"] = json!(true);
-    state.hosted_check = Some(metadata);
-    store.save(state)?;
-    // Checker calls use the account grant. A legacy single login rotated to that
-    // audience, so restore the sync audience, then prove the same remote owner
-    // and baseline before any upload. Failed restoration cannot authorize transfer.
-    exchange.auth.restore_legacy_resource(&resource()?)?;
-    let verified = exchange.request("/sync/v1/state", None)?;
-    compatible(&verified)?;
-    if verified["accepted"].as_str() != remote || verified["pending"] != *remote_pending {
-        return Err("hosted state changed during checking; local knowledge retained, retry sync".into());
-    }
     let bundle = tempfile::NamedTempFile::new_in(&store.root)?;
     let path = bundle.path().to_str().ok_or("non-UTF8 bundle")?;
     let exclusion = remote
@@ -1078,7 +1055,6 @@ fn cycle_inner(store: &Store, state: &mut State, runtime: &Path, run_pickup: boo
         &published,
         &store.home,
         &policy,
-        runtime,
     )?;
     store.save(state)?;
     let needs_resync = if run_pickup {
@@ -1193,7 +1169,7 @@ fn status(store: &Store, state: &State) -> Result<Value> {
         reconciliations.remove(0)
     };
     Ok(
-        json!({"enabled":selection::settings(&store.home)?.mode == "enabled","consent":selection::settings(&store.home)?,"device":state.device,"binding":state.binding,"accepted":accepted,"uploaded_publication":state.uploaded,"hosted_check":state.hosted_check,"cloud_pickup":state.cloud_pickup,"publication":state.projection,"reconciliation":pending,"additional_reconciliations":reconciliations,"remote_pending":state.remote_pending,"runner":runner::status(&store.home),"runner_error":runner::error(store)?}),
+        json!({"enabled":selection::settings(&store.home)?.mode == "enabled","consent":selection::settings(&store.home)?,"device":state.device,"binding":state.binding,"accepted":accepted,"uploaded_publication":state.uploaded,"cloud_pickup":state.cloud_pickup,"publication":state.projection,"reconciliation":pending,"additional_reconciliations":reconciliations,"remote_pending":state.remote_pending,"runner":runner::status(&store.home),"runner_error":runner::error(store)?}),
     )
 }
 const REPAIR_INSTRUCTION: &str = "Read repair_guide. Resolve it for the user before using the affected notes while keeping other work moving, asking only if resolution would change meaning or sharing.";
@@ -1308,7 +1284,6 @@ fn initialize(store: &Store) -> Result<State> {
         device: random.iter().map(|b| format!("{b:02x}")).collect(),
         binding: Binding::Unbound,
         uploaded: None,
-        hosted_check: None,
         pending: None,
         additional_pending: Vec::new(),
         remote_pending: json!([]),

@@ -28,7 +28,7 @@ mkdir -m 700 "$prefix"
 # Only remove the application we just created; preserve even an incomplete home.
 trap 'rm -rf "$prefix"' 0
 trap 'exit 1' 1 2 15
-cp -R Cargo.toml Cargo.lock build.rs install-local.sh README.md AGENTS.md .gitignore rust-toolchain.toml package.json integrations src laws scripts nodes trees "$prefix/"
+cp -R Cargo.toml Cargo.lock build.rs install-local.sh README.md AGENTS.md .gitignore rust-toolchain.toml integrations src laws scripts nodes trees "$prefix/"
 # Optional checked documentation belongs to the stamped source inventory too.
 if [ -d docs ]; then cp -R docs "$prefix/"; fi
 cp target/debug/sifttext "$prefix/sifttext"

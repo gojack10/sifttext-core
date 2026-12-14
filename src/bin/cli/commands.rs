@@ -125,17 +125,6 @@ const GROUPS: &[Group] = &[
             command("runtime-check", "Verify executable assets").guide(SOURCE_GUIDE),
         ],
     },
-    Group {
-        name: "sessions",
-        guide: "3651b9b0-fc21-4c67-9d79-84ef3af963ce",
-        commands: &[
-            command("session-retention-config HOME", "Read session retention settings"),
-            command("session-capture SOURCE DESCRIPTOR.json ARCHIVE_ROOT", "Retain a session in Git"),
-            command("session-attach HOME NODE DESCRIPTOR.json TOPIC ARCHIVE_ROOT [-y]", "Attach a retained session"),
-            command("session-backup HOME", "Push the opted-in archive backup"),
-            command("session-restore HOME ARCHIVE_ROOT", "Restore retained session links"),
-        ],
-    },
 ];
 
 pub(super) fn help() -> Result<String> {

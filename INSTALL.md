@@ -252,10 +252,6 @@ For rollback, use `sifttext update --rollback` and follow the installed guide th
 | Native `source_freshness` | Inspect the diagnostic and status before an explicit retry. |
 | Persistent refusal | Retain its journal for repair. Preserve accepted history and avoid deleting caches to bypass it. |
 
-## Optional session evidence
-
-Enable private session retention only when the user requests it, following [the session-retention guide](integrations/pi/README.md). Keep its archive outside the knowledge home so transcripts remain separate from submitted knowledge.
-
 ## Complete this agent's setup
 
 After the installer finishes, use the absolute command it printed if PATH is not yet available. Locate its instruction entry:

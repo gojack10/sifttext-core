@@ -1,8 +1,9 @@
-//! OAuth endpoints stay within the selected trusted account service or realm.
+//! OIDC endpoints stay within the selected trusted Keycloak realm.
 use super::{PLATFORM, http_response, json_response, text};
 use crate::Result;
 
 pub(super) const PRODUCTION_ISSUER: &str = "https://auth.sifttext.com/realms/sifttext";
+const STAGING_ISSUER: &str = "https://auth-staging.sifttext.com/realms/sifttext";
 const PRODUCTION_CLIENT: &str = "sifttext-core";
 
 pub(super) struct Provider {
@@ -10,27 +11,30 @@ pub(super) struct Provider {
     pub authorization: String,
     pub token: String,
     pub revocation: String,
-    pub registration: Option<String>,
-    pub client_id: Option<String>,
+    pub client_id: String,
     pub verify_callback_issuer: bool,
 }
 
-pub(super) fn configured_issuer(origin: &str) -> Result<Option<String>> {
+pub(super) fn issuer_for(origin: &str) -> Result<String> {
     let Some(value) = std::env::var_os("SIFTTEXT_AUTH_ISSUER") else {
-        return Ok(None);
+        return match origin {
+            PLATFORM => Ok(PRODUCTION_ISSUER.to_owned()),
+            "https://staging.sifttext.com" => Ok(STAGING_ISSUER.to_owned()),
+            _ => Err("loopback authentication origin requires SIFTTEXT_AUTH_ISSUER".into()),
+        };
     };
     let value = value.into_string().map_err(|_| "invalid issuer encoding")?;
     if origin == PLATFORM {
         if value != PRODUCTION_ISSUER {
             return Err("production account origin requires its exact production issuer".into());
         }
-        return Ok(Some(value));
+        return Ok(value);
     }
     if origin == "https://staging.sifttext.com" {
-        if value != "https://auth-staging.sifttext.com/realms/sifttext" {
+        if value != STAGING_ISSUER {
             return Err("staging account origin requires its exact staging issuer".into());
         }
-        return Ok(Some(value));
+        return Ok(value);
     }
     let (port, path) = value
         .strip_prefix("http://127.0.0.1:")
@@ -46,49 +50,21 @@ pub(super) fn configured_issuer(origin: &str) -> Result<Option<String>> {
     {
         return Err("invalid loopback issuer".into());
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 pub(super) fn for_login(origin: &str) -> Result<Provider> {
-    if let Some(issuer) = configured_issuer(origin)? {
-        return for_issuer(origin, &issuer);
-    }
-    // The legacy authority has no Keycloak realm. Only an absent realm
-    // selects legacy login; malformed discovery and outages fail closed.
-    if origin == PLATFORM
-        && let Some(provider) = discover(PRODUCTION_ISSUER)?
-    {
-        return Ok(provider);
-    }
-    Ok(legacy(origin))
+    discover(&issuer_for(origin)?)
 }
 
-pub(super) fn for_issuer(origin: &str, issuer: &str) -> Result<Provider> {
-    if issuer.is_empty() {
-        return Ok(legacy(origin));
-    }
-    discover(issuer)?.ok_or_else(|| "Saved sign-in authority is unavailable. Run sifttext login.".into())
+pub(super) fn for_issuer(issuer: &str) -> Result<Provider> {
+    discover(issuer)
 }
 
-fn legacy(origin: &str) -> Provider {
-    Provider {
-        issuer: String::new(),
-        authorization: format!("{origin}/oauth/authorize"),
-        token: format!("{origin}/oauth/token"),
-        revocation: format!("{origin}/oauth/revoke"),
-        registration: Some(format!("{origin}/oauth/register")),
-        client_id: None,
-        verify_callback_issuer: false,
-    }
-}
-
-fn discover(issuer: &str) -> Result<Option<Provider>> {
+fn discover(issuer: &str) -> Result<Provider> {
     let (status, body) = http_response(
         issuer, "/.well-known/openid-configuration", None, None, "GET", None, None,
     )?;
-    if status == 404 {
-        return Ok(None);
-    }
     if status != 200 {
         return Err(format!("OIDC discovery returned HTTP {status}").into());
     }
@@ -132,13 +108,12 @@ fn discover(issuer: &str) -> Result<Option<Provider>> {
     if issuer == PRODUCTION_ISSUER && !verify_callback_issuer {
         return Err("production OIDC must include the issuer in its authorization response".into());
     }
-    Ok(Some(Provider {
+    Ok(Provider {
         issuer: issuer.to_owned(),
         authorization,
         token,
         revocation,
-        registration: None,
-        client_id: Some(client_id),
+        client_id,
         verify_callback_issuer,
-    }))
+    })
 }

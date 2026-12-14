@@ -997,7 +997,7 @@ fn execute(
                 serde_json::json!({"status":"not_required","reason":"accepted_replication"})
             }
         } else {
-            crate::hosted_checks::publication(&mut reader, baseline, &final_view, review, replication)
+            crate::hosted_checks::publication(&mut reader, baseline, &final_view, review)
         };
         if replication { result["replication"] = serde_json::json!(true); }
         if result["status"] == "unchecked" && path.try_exists()? {

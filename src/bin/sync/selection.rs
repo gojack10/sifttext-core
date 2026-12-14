@@ -500,15 +500,6 @@ fn inverse(
             {
                 return Err("hosted deletion has local-only children; rehome locally".into());
             }
-            if full
-                .files
-                .contains_key(&format!("nodes/{id}/session-sources.json"))
-            {
-                return Err(
-                    "hosted deletion has retained local session provenance; reconcile locally"
-                        .into(),
-                );
-            }
             result
                 .files
                 .retain(|path, _| !path.starts_with(&format!("nodes/{id}/")));

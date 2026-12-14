@@ -21,8 +21,6 @@ use std::{
 
 const PLATFORM: &str = "https://app.sifttext.com";
 pub const WORKSPACE_ORIGIN: &str = "https://workspace.sifttext.com";
-const LEGACY_GRANT: &str = "credentials.json";
-const ACTIVE_PRODUCTION_ISSUER: &str = "keycloak-active";
 // The checker service bounds the complete UTF-8 JSON body, not just source text.
 pub(crate) const CHECK_REQUEST_LIMIT: usize = 128 * 1024;
 
@@ -110,10 +108,10 @@ fn account_resource() -> Result<String> {
     Ok(format!("{}/mcp", origin()?))
 }
 
-/// The command that saves a grant for `resource` under `issuer`. The legacy service has one
-/// login, and the production login also signs in to Workspace.
+/// The command that saves a grant for `resource` under `issuer`. Production login
+/// connects both the account and Workspace in one command.
 fn login_command(issuer: &str, resource: &str) -> Result<String> {
-    Ok(if issuer.is_empty() || issuer == provider::PRODUCTION_ISSUER
+    Ok(if issuer == provider::PRODUCTION_ISSUER
         || resource.is_empty() || resource == account_resource()? {
         "sifttext login".to_owned()
     } else {
@@ -121,28 +119,13 @@ fn login_command(issuer: &str, resource: &str) -> Result<String> {
     })
 }
 
-// Leave legacy credentials readable by the previous CLI. OIDC grants are bound
-// to one resource and are never written to the legacy credential file.
 fn grant_filename(origin: &str, issuer: &str, resource: &str) -> Result<String> {
-    if issuer.is_empty() {
-        return Ok(LEGACY_GRANT.to_owned());
-    }
     let key = serde_json::to_vec(&(origin, issuer, resource))?;
     Ok(format!("grant-{:x}.json", Sha256::digest(key)))
 }
 
-fn saved_issuer(dir: &Path, origin: &str) -> Result<String> {
-    if let Some(issuer) = provider::configured_issuer(origin)? {
-        return Ok(issuer);
-    }
-    if origin == PLATFORM && dir.join(ACTIVE_PRODUCTION_ISSUER).try_exists()? {
-        return Ok(provider::PRODUCTION_ISSUER.to_owned());
-    }
-    Ok(String::new())
-}
-
 impl Store {
-    fn open(resource: &str, login_issuer: Option<&str>) -> Result<Self> {
+    fn open(resource: &str) -> Result<Self> {
         let origin = origin()?;
         let home = fs::canonicalize(std::env::var_os("HOME").ok_or("HOME is not set")?)?;
         let destination = home.join(".config/sifttext/account");
@@ -188,10 +171,10 @@ impl Store {
         if !managed() && unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("another authentication command is running".into());
         }
-        let issuer = match login_issuer {
-            Some(issuer) => issuer.to_owned(),
-            None if managed() => String::new(),
-            None => saved_issuer(&dir, &origin)?,
+        let issuer = if managed() {
+            String::new()
+        } else {
+            provider::issuer_for(&origin)?
         };
         if issuer == provider::PRODUCTION_ISSUER {
             let audience = resource.strip_suffix("/mcp");
@@ -235,24 +218,6 @@ impl Store {
         Ok(())
     }
 
-    // Normal requests use the last successful production sign-in without
-    // contacting discovery. Re-signing in after rollback selects legacy again.
-    fn activate(&self) -> Result<()> {
-        if self.origin != PLATFORM {
-            return Ok(());
-        }
-        let active = self.dir.join(ACTIVE_PRODUCTION_ISSUER);
-        if self.issuer == provider::PRODUCTION_ISSUER {
-            let file = tempfile::NamedTempFile::new_in(&self.dir)?;
-            file.as_file().sync_all()?;
-            file.persist(active)?;
-        } else {
-            Self::remove(&active)?;
-        }
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
-    }
-
     fn remove(path: &Path) -> Result<()> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -261,14 +226,8 @@ impl Store {
         }
     }
 
-    fn clear(&self, resource: &str) -> Result<()> {
+    fn clear(&self) -> Result<()> {
         Self::remove(&self.path())?;
-        if self.origin == PLATFORM && resource == account_resource()? {
-            // A default-account logout also drops any saved login for the
-            // inactive production authority. Workspace grants are separate.
-            let inactive = if self.issuer.is_empty() { provider::PRODUCTION_ISSUER } else { "" };
-            Self::remove(&self.dir.join(grant_filename(&self.origin, inactive, resource)?))?;
-        }
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
@@ -629,9 +588,6 @@ fn tokens(
         None,
         None,
     )?;
-    if status != 200 && provider.issuer.is_empty() {
-        return Err("Platform authorization is no longer available. Run sifttext login to reconnect.".into());
-    }
     let value = json_response(status, &body)?;
     if status != 200 {
         let resource = fields.iter().find(|(key, _)| *key == "resource").map_or("", |(_, value)| *value);
@@ -661,11 +617,11 @@ fn tokens(
 
 fn refresh_for(store: &Store, credentials: &mut Credentials, resource: &str) -> Result<()> {
     store.check_provider(credentials)?;
-    if !credentials.issuer.is_empty() && credentials.resource != resource {
+    if credentials.resource != resource {
         return Err(format!("Saved sign-in is bound to another resource. Run {} to sign in for {resource}.",
             login_command(&store.issuer, resource)?).into());
     }
-    let provider = provider::for_issuer(&store.origin, &store.issuer)?;
+    let provider = provider::for_issuer(&store.issuer)?;
     let mut refreshed = tokens(
         &provider,
         &credentials.origin,
@@ -703,7 +659,7 @@ impl SyncAccess {
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
         let dir = PathBuf::from(home).join(".config/sifttext/account");
         let origin = origin()?;
-        let issuer = saved_issuer(&dir, &origin)?;
+        let issuer = provider::issuer_for(&origin)?;
         let path = dir.join(grant_filename(&origin, &issuer, &account_resource()?)?);
         match fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
@@ -814,21 +770,16 @@ impl SyncAccess {
     }
 
     pub fn open(resource: &str) -> Result<Self> {
-        let store = Store::open(resource, None)?;
+        let store = Store::open(resource)?;
         if managed() { return Ok(Self { dir: store.dir.clone(), file: store.path(), credentials: None }); }
-        let mut credentials = if store.issuer.is_empty() || resource == account_resource()? {
+        let mut credentials = if resource == account_resource()? {
             store.load()?
         } else {
             let command = login_command(&store.issuer, resource)?;
             store.load().map_err(|_| format!("No saved grant for {resource}. Run {command}."))?
         };
         store.check_provider(&credentials)?;
-        let saved_resource = if credentials.resource.is_empty() {
-            format!("{}/mcp", credentials.origin)
-        } else {
-            credentials.resource.clone()
-        };
-        if saved_resource != resource || credentials.expires_at <= now()?.saturating_add(60) {
+        if credentials.resource != resource || credentials.expires_at <= now()?.saturating_add(60) {
             refresh_for(&store, &mut credentials, resource)?;
         }
         Ok(Self { dir: store.dir.clone(), file: store.path(), credentials: Some(credentials) })
@@ -839,7 +790,7 @@ impl SyncAccess {
         let saved = Credentials::load(&self.file)?;
         // Rotation may serve another resource without replacing the login.
         if !saved.same_login(credentials)
-            || saved_issuer(&self.dir, &credentials.origin)? != credentials.issuer
+            || provider::issuer_for(&credentials.origin)? != credentials.issuer
         {
             return Err("saved login changed during sync; no further transfer attempted".into());
         }
@@ -847,7 +798,7 @@ impl SyncAccess {
     }
     pub fn renew(&mut self, resource: &str) -> Result<()> {
         let Some(credentials) = self.credentials.as_mut() else { return Ok(()); };
-        let store = Store::open(resource, None)?;
+        let store = Store::open(resource)?;
         if store.path() != self.file {
             return Err("Saved sign-in changed while this command ran. Run the command again.".into());
         }
@@ -865,22 +816,14 @@ impl SyncAccess {
         }
         refresh_for(&store, credentials, resource)
     }
-
-    pub fn restore_legacy_resource(&mut self, resource: &str) -> Result<()> {
-        if self.credentials.as_ref().is_some_and(|grant| grant.issuer.is_empty()) {
-            self.renew(resource)?;
-        }
-        Ok(())
-    }
 }
 
 fn account(store: &Store, credentials: &mut Credentials, resource: &str) -> Result<Value> {
     store.check_provider(credentials)?;
-    if (!credentials.resource.is_empty() && credentials.resource != resource)
-        || credentials.expires_at <= now()?.saturating_add(30) {
+    if credentials.resource != resource || credentials.expires_at <= now()?.saturating_add(30) {
         refresh_for(store, credentials, resource)?;
     }
-    let workspace = !credentials.issuer.is_empty() && resource != account_resource()?;
+    let workspace = resource != account_resource()?;
     let path = if workspace { "/oauth/hosted-account" } else { "/oauth/account" };
     let endpoint = if workspace {
         resource.strip_suffix("/mcp").ok_or("invalid workspace resource")?.to_owned()
@@ -901,12 +844,6 @@ fn account(store: &Store, credentials: &mut Credentials, resource: &str) -> Resu
         )?;
     }
     if response.0 != 200 {
-        if credentials.issuer.is_empty() {
-            return Err(
-                "could not verify Platform account; run sifttext login if authorization was revoked"
-                    .into(),
-            );
-        }
         return Err(format!("Account verification at {endpoint}{path} returned HTTP {}. A 403 can mean this signed-in identity has no enabled SiftText account mapping; a 401 means the resource rejected its token.", response.0).into());
     }
     if !response.1["paid"].is_boolean() {
@@ -1058,22 +995,8 @@ fn authorize(
     let state = random()?;
     let verifier = random()?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let client_id = if let Some(client_id) = &provider.client_id {
-        client_id.clone()
-    } else {
-        let registration = json!({"client_name":"SiftText CLI", "redirect_uris":[redirect], "token_endpoint_auth_method":"none", "grant_types":["authorization_code","refresh_token"], "response_types":["code"]});
-        let (status, value) = http(
-            provider.registration.as_deref().ok_or("missing client registration endpoint")?,
-            "", None, Some(("application/json", &registration.to_string())),
-        )?;
-        if status != 200 && status != 201 {
-            return Err("could not register SiftText CLI with Platform".into());
-        }
-        text(&value, "client_id")?.to_owned()
-    };
-    let client_id = client_id.as_str();
+    let client_id = provider.client_id.as_str();
     let scope = if combined { "openid account:read mcp" }
-        else if provider.issuer.is_empty() { "mcp" }
         else if resource == account_resource()? { "openid account:read" }
         else { "openid mcp" };
     let url = format!(
@@ -1187,26 +1110,13 @@ fn login(store: &Store, provider: &provider::Provider, resource: &str, combined:
         if provider.issuer == provider::PRODUCTION_ISSUER {
             store.save(&credentials)?;
         }
-        store.activate()?;
         show_account(&account)?;
         if combined {
             writeln!(std::io::stdout(), "Authentication successful. Account and Workspace connected.")?;
-            Ok(())
-        } else if !provider.issuer.is_empty() {
-            writeln!(std::io::stdout(), "Authentication successful. Service entitlements are enforced separately.")?;
-            Ok(())
-        } else if account["paid"] == true {
-            writeln!(std::io::stdout(), "Authentication successful.")?;
-            Ok(())
         } else {
-            writeln!(
-                std::io::stdout(),
-                "Payment pending or subscription inactive. Complete payment on Platform, then run sifttext login again.\n{}/",
-                store.origin,
-            )?;
-            open_browser(&format!("{}/", store.origin));
-            Err("paid activation has not been confirmed; offline knowledge remains available".into())
+            writeln!(std::io::stdout(), "Authentication successful. Service entitlements are enforced separately.")?;
         }
+        Ok(())
     })();
     if let Some(mut stream) = browser_callback {
         let (status, body) = if result.is_ok() {
@@ -1268,17 +1178,11 @@ pub fn run(command: &str, selected_resource: Option<&str>) -> Result<()> {
     let resource = selected_resource.unwrap_or(&default_resource);
     if command == "login" {
         let provider = provider::for_login(&origin()?)?;
-        if selected_resource.is_some() && provider.issuer.is_empty() {
-            return Err("The current sign-in service uses a single login. Run sifttext login.".into());
-        }
-        let store = Store::open(resource, Some(&provider.issuer))?;
+        let store = Store::open(resource)?;
         let combined = selected_resource.is_none() && provider.issuer == provider::PRODUCTION_ISSUER;
         return login(&store, &provider, resource, combined);
     }
-    let store = Store::open(resource, None)?;
-    if selected_resource.is_some() && store.issuer.is_empty() {
-        return Err("The current sign-in service uses a single login. Omit --resource.".into());
-    }
+    let store = Store::open(resource)?;
     match command {
         "account" => {
             let mut credentials = store.load()?;
@@ -1287,11 +1191,11 @@ pub fn run(command: &str, selected_resource: Option<&str>) -> Result<()> {
         "logout" => {
             let credentials = store.load().ok();
             // Local removal comes first, even when offline or the saved file is malformed.
-            store.clear(resource)?;
+            store.clear()?;
             let revoked = credentials
                 .filter(|c| store.check_provider(c).is_ok())
                 .is_some_and(|c| {
-                    let Ok(provider) = provider::for_issuer(&store.origin, &store.issuer) else { return false; };
+                    let Ok(provider) = provider::for_issuer(&store.issuer) else { return false; };
                     http(
                         &provider.revocation,
                         "",

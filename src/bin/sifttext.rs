@@ -191,31 +191,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
     if args.first().is_some_and(|cmd| sifttext_file_graph::hosted_checks::is_command(cmd)) {
         return sifttext_file_graph::hosted_checks::run(&args);
     }
-    if args
-        .as_slice()
-        .first()
-        .is_some_and(|arg| arg == "session-retention-config")
-    {
-        let [_, home] = args.as_slice() else {
-            return Err("usage: sifttext session-retention-config HOME".into());
-        };
-        println!(
-            "{}",
-            render_cli_receipt(&local::session_retention_config(Path::new(home))?)?
-        );
-        return Ok(());
-    }
-    if args.first().is_some_and(|arg| arg == "session-backup") {
-        let [_, home] = args.as_slice() else {
-            return Err("usage: sifttext session-backup HOME".into());
-        };
-        let receipt = local::backup_session_archive(Path::new(home))?;
-        println!(
-            "{}",
-            render_cli_receipt(&json!({"status":receipt["status"], "commit":receipt["commit"]}))?
-        );
-        return Ok(());
-    }
     if args.first().is_some_and(|arg| arg == "source-code") {
         if args.len() != 1 {
             return Err("usage: sifttext source-code".into());
@@ -734,42 +709,6 @@ fn run(hosted_summary: &mut Option<String>) -> Result<()> {
         [cmd, home, flag] if cmd == "worktree" && flag == "--for-import" => {
             local::import_worktree(&policy, Path::new(home))?
         },
-        [cmd, source, descriptor, archive] if cmd == "session-capture" => {
-            let descriptor_path = absolute(descriptor)?;
-            let metadata = std::fs::symlink_metadata(&descriptor_path)?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                return Err("descriptor must be a regular file".into());
-            }
-            let value = serde_json::from_slice(&std::fs::read(descriptor_path)?)?;
-            local::capture_session(Path::new(source), &value, Path::new(archive))?
-        }
-        [cmd, home, node, descriptor, topic, archive, rest @ ..]
-            if cmd == "session-attach" && (rest.is_empty() || rest == ["-y"]) =>
-        {
-            let force = !rest.is_empty();
-            let descriptor_path = absolute(descriptor)?;
-            let metadata = std::fs::symlink_metadata(&descriptor_path)?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                return Err("descriptor must be a regular file".into());
-            }
-            let value = serde_json::from_slice(&std::fs::read(descriptor_path)?)?;
-            local::attach_session_with_gate(
-                Path::new(home),
-                node,
-                &value,
-                topic,
-                Path::new(archive),
-                |receipt| {
-                    check_large_return(
-                        &format!("{}\n", render_cli_receipt(receipt)?),
-                        force,
-                    )
-                },
-            )?
-        }
-        [cmd, home, archive] if cmd == "session-restore" => {
-            local::restore_session_links(Path::new(home), Path::new(archive))?
-        }
         [cmd, path, name, summary, rest @ ..] if cmd == "create" && rest.len() <= 1 => {
             let created = local::create(
                 &policy,

@@ -410,7 +410,6 @@ pub(crate) fn publication(
     before: Option<&GitView>,
     after: &GitView,
     options: PublicationReview<'_>,
-    replication: bool,
 ) -> Value {
     if let Some(exemption) = documentation_only(before, after) { return exemption }
     let scope = match ReviewScope::read(&reader.repo, before, after) {
@@ -422,10 +421,9 @@ pub(crate) fn publication(
     } else {
         match SyncAccess::saved_login_exists() {
             Ok(false) => json!({"status":"not_required","reason":"logged_out"}),
-            _ if options.skip && !replication => json!({"status":"unchecked","waived":true,"reason":"user_waived"}),
+            _ if options.skip => json!({"status":"unchecked","waived":true,"reason":"user_waived"}),
             Err(error) => unavailable(error),
             Ok(true) => match SyncAccess::checks() {
-                Ok(mut access) if replication => publication_with_access(reader, after, &scope, &mut access, true),
                 Ok(mut access) => match account_balance(&mut access) {
                     Ok(account) if account["paid"] == true => review_packet(reader, after, &scope, options.work_packet, &mut access),
                     Ok(account) if introductory_trial(&account) =>
@@ -527,15 +525,9 @@ fn account_balance(access: &mut SyncAccess) -> Result<Value> {
     Ok(account)
 }
 
-/// Sync reviews a publication only for an active subscriber. An account on the
-/// introductory trial sends nothing to the reviewer and is charged nothing.
-fn subscriber(access: &mut SyncAccess) -> Result<bool> {
-    Ok(account_balance(access)?["paid"] == true)
-}
-
 /// Whether the signed-in account has an active subscription.
 pub fn subscribed() -> Result<bool> {
-    subscriber(&mut SyncAccess::checks()?)
+    Ok(account_balance(&mut SyncAccess::checks()?)?["paid"] == true)
 }
 
 fn read_work_packet(path: &Path) -> Result<WorkPacket> {
@@ -595,58 +587,6 @@ fn review_packet(
     attempt().unwrap_or_else(unavailable)
 }
 
-/// Gate only the already-selected independent publication repository. Checks use
-/// the account grant; with the legacy single login this rotates the sync audience,
-/// so the caller must restore its sync resource and reverify home.
-pub fn sync_publication(
-    policy: &crate::Policy,
-    repo: &Path,
-    reviewed_home: &Path,
-    baseline: Option<&str>,
-    candidate: &str,
-    workspace: &SyncAccess,
-) -> Value {
-    let read = || -> Result<Value> {
-        let tree = crate::local::reader_git(repo, &["rev-parse", "--verify", "--end-of-options", &format!("{candidate}^{{tree}}")])?;
-        // This is advisory only. Exact tree identity lets own-account sync
-        // carry the original review outcome without paying to review it again.
-        let common = crate::local::reader_git(reviewed_home,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let retained = Path::new(&common).join("sifttext-hosted-checks").join(format!("{}.json", tree));
-        if retained.try_exists()? {
-            let check = documentation_exempt_record(serde_json::from_slice(&crate::read_regular(&retained)?)?);
-            let context = &check["results"][0]["response"]["context"];
-            if check["waived"] == true || (context["review_mode"] == WORK_PACKET_MODE
-                && context["candidate_tree"] == tree
-                && (check["status"] == "passed" || check["accepted_despite_findings"] == true))
-            {
-                return Ok(check);
-            }
-        }
-        let mut reader = GitReader::new(policy, repo)?;
-        let before = baseline.map(|sha| reader.view(sha)).transpose()?;
-        let after = reader.view(candidate)?;
-        if let Some(exemption) = documentation_only(before.as_deref(), &after) { return Ok(exemption) }
-        let scope = ReviewScope {
-            selected: after.nodes.keys().cloned().collect(),
-            included: changed_nodes(before.as_deref(), &after).into_iter()
-                .filter(|id| !crate::native_kb::documentation(id)).collect(),
-            excluded: Vec::new(),
-        };
-        Ok(publication_with_access(
-            &mut reader,
-            &after,
-            &scope,
-            &mut SyncAccess::checks_for_sync(workspace)?,
-            true,
-        ))
-    };
-    match read() {
-        Ok(value) => value,
-        Err(error) => unavailable(error),
-    }
-}
-
 fn changed_nodes(before: Option<&GitView>, after: &GitView) -> Vec<String> {
     after.nodes.iter().filter(|(id, node)|
         before.and_then(|view| view.nodes.get(*id)).is_none_or(|old| old.text_hash != node.text_hash)
@@ -660,71 +600,6 @@ fn documentation_only(before: Option<&GitView>, after: &GitView) -> Option<Value
     } else if changed.iter().all(|id| crate::native_kb::documentation(id)) {
         Some(json!({"status":"exempt", "reason":"official_documentation", "exempt_nodes":changed}))
     } else { None }
-}
-
-fn publication_with_access(
-    reader: &mut GitReader,
-    after: &GitView,
-    scope: &ReviewScope,
-    access: &mut SyncAccess,
-    subscription_only: bool,
-) -> Value {
-    let mut results = Vec::new();
-    let mut attempt = || -> Result<Value> {
-        if subscription_only && !subscriber(access)? {
-            return Ok(json!({"status":"not_required","reason":"no_active_subscription"}));
-        }
-        for id in &scope.included {
-            let text = scope.markdown(reader, after, id)?;
-            let body = json!({"checker":"epistemic", "text":text,
-                "context":{"node_id":id, "candidate_tree":after.tree, "candidate_version":after.version}});
-            let mut value = response(
-                access,
-                "POST",
-                ROOT,
-                Some(&body),
-                false,
-            )?;
-            // Authenticate the saved result at its use boundary. Older servers
-            // without candidate binding cannot certify this candidate's review.
-            if completed(&value) && (value["checker"] != "epistemic"
-                || value["checker_version"].as_str().is_none_or(str::is_empty)
-                || value["context"] != body["context"]
-                || value["text_sha256"] != crate::sha256(text.as_bytes()))
-            {
-                value["status"] = json!("failed");
-                value["complete"] = json!(false);
-                value["passed"] = Value::Null;
-                value["error"] = json!("review_identity_mismatch");
-                value["detail"] = json!("The saved result did not confirm this exact candidate and node text. Update the checker service before relying on candidate review reuse.");
-                value["output"] = json!("");
-            }
-            let passed = completed(&value) && value["passed"] == true;
-            let findings = has_findings(&value);
-            results.push(json!({"node":id,"text_sha256":crate::sha256(text.as_bytes()),
-                "response":value}));
-            if !passed && !findings {
-                return Ok(
-                    json!({"status":if results.iter().any(|item| has_findings(&item["response"])) {"findings"} else {"unchecked"},
-                        "reason":"checker_unavailable_or_no_credits","results":results}),
-                );
-            }
-        }
-        Ok(if results.iter().any(|item| has_findings(&item["response"])) {
-            json!({"status":"findings","results":results})
-        } else if results.is_empty() {
-            json!({"status":"not_required","reason":"no_changed_node_text"})
-        } else {
-            json!({"status":"passed","results":results})
-        })
-    };
-    match attempt() {
-        Ok(value) => value,
-        Err(error) => {
-            json!({"status":if results.iter().any(|item| has_findings(&item["response"])) {"findings"} else {"unchecked"},
-                "reason":"service_unavailable","detail":error.to_string(),"uncertain_usage":true,"results":results})
-        }
-    }
 }
 
 /// Keep publication diagnostics without duplicating hosted quoted text or input.
