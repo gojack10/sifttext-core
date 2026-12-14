@@ -302,7 +302,11 @@ fn ignored_entry(root: &Path, path: &Path, durable_home: bool) -> Result<()> {
         // and holds its lock through publication and finishing.
         (durable_home && (path == Path::new(".sifttext/trial/chat-upload.json")
             || matches!(parts.as_slice(), [".sifttext", "trial", "chats", _])))
-            || (durable_home && path == Path::new(".sifttext/config.json"))
+            || (durable_home && [
+                ".sifttext/config.json",
+                ".sifttext/format-migration.json",
+                ".sifttext/format-migration.lock",
+            ].iter().any(|state| path == Path::new(state)))
             || [
                 ".sifttext/index.sqlite",
                 ".sifttext/index.sqlite-journal",

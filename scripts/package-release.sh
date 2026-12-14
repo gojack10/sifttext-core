@@ -18,9 +18,13 @@ BEND=$(sh scripts/bend-path.sh)
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 mkdir -p "$STAGE/package"
+# Archive tracked HEAD entries only so gitignored local caches never leak into release tarballs.
+PATHS=
 for name in Cargo.toml Cargo.lock build.rs README.md AGENTS.md .gitignore rust-toolchain.toml install-local.sh integrations src laws scripts nodes trees; do
-  [ ! -e "$name" ] || cp -R "$name" "$STAGE/package/$name"
+  if git cat-file -e "HEAD:$name" 2>/dev/null; then PATHS="$PATHS $name"; fi
 done
+# shellcheck disable=SC2086
+git archive --format=tar HEAD -- $PATHS | tar -xf - -C "$STAGE/package"
 mkdir "$STAGE/package/build"
 # Already-installed older updaters verify candidate.sha256 and helper digests
 # and invoke build/graph-policy when applying KB updates. Current runtimes link
@@ -52,7 +56,7 @@ cp "$STAGE/package/release.json" "$OUTPUT/release-info.json"
 "$TAR" --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner --format=gnu -C "$STAGE" -cf "$STAGE/archive.tar" package
 gzip -n -c "$STAGE/archive.tar" > "$OUTPUT/sifttext-$PLATFORM.tar.gz"
 mkdir "$STAGE/kb"
-cp -R nodes trees "$STAGE/kb/"
+cp -R "$STAGE/package/nodes" "$STAGE/package/trees" "$STAGE/kb/"
 rm -rf "$STAGE/package"
 mv "$STAGE/kb" "$STAGE/package"
 "$TAR" --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner --format=gnu -C "$STAGE" -cf "$STAGE/archive.tar" package

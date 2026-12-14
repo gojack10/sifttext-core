@@ -13,6 +13,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn ignore_legacy<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| ())
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Pending {
@@ -22,6 +26,9 @@ struct Pending {
     base: String,
     branch: String,
     explicit: BTreeSet<String>,
+    // Legacy v0.3.60 journals may still carry authored_deltas across an upgrade.
+    #[serde(rename = "authored_deltas", default, skip_serializing, deserialize_with = "ignore_legacy")]
+    _legacy_authored_deltas: (),
     // Exact Core-created transition; never permission for arbitrary draft edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_heads: Option<(String, String)>,
@@ -460,6 +467,7 @@ fn submit_with_status(
             base: base.clone(),
             branch,
             explicit: request.explicit.clone(),
+            _legacy_authored_deltas: (),
             prepared_heads: None,
             prepared_delta: None,
             completed_head: None,
